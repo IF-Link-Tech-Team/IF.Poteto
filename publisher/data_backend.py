@@ -4,7 +4,7 @@ import time
 from publisher.backend import BackendError
 from publisher.runtime import RuntimeRegistry
 from publisher.executor import ExecutionFailure
-from publisher.store import NATIVE_DATABASE_DRIVER, SANDBOX_DRIVER
+from publisher.store import NATIVE_DATABASE_DRIVER, NATIVE_VOLUME_DRIVER, SANDBOX_DRIVER
 
 
 class DataBackend:
@@ -38,6 +38,10 @@ class DataBackend:
 
     def create(self,resource,check,*,import_id=None):
         account=self.account(resource['project_id'])
+        if resource.get('runtime_driver') == NATIVE_VOLUME_DRIVER:
+            check()
+            return self.client.native_volume(account, resource['id'], resource['project_id'],
+                                             'ensure', stage=resource['stage'], import_id=import_id)
         if resource.get('runtime_driver') == NATIVE_DATABASE_DRIVER:
             check()
             credentials=self.store.unseal(resource['definition'])
@@ -83,6 +87,10 @@ class DataBackend:
         raise BackendError('PostgreSQL did not become ready; existing volume was preserved')
 
     def remove(self,resource,check):
+        if resource.get('runtime_driver') == NATIVE_VOLUME_DRIVER:
+            check()
+            return self.client.native_volume(self.account(resource['project_id']), resource['id'],
+                                             resource['project_id'], 'delete', stage=resource['stage'])
         if resource.get('runtime_driver') == NATIVE_DATABASE_DRIVER:
             check()
             return self.client.native_database(self.account(resource['project_id']),resource['id'],resource['project_id'],'delete')

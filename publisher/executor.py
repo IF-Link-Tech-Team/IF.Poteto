@@ -134,15 +134,19 @@ class ExecutionClient:
         return self.request('POST', '/v1/databases/' + resource_id,
                             fields | {'action':action,'account_id':account_id,'project_id':project_id})
 
+    def native_volume(self, account_id, resource_id, project_id, action, **fields):
+        return self.request('POST', '/v1/volumes/' + resource_id,
+                            fields | {'action':action,'account_id':account_id,'project_id':project_id})
+
     def restore_data(self,account_id,spec,payload):
         with Path(payload).open('rb') as source:
             return self.request('POST','/v1/runtimes/'+account_id+'/restore-data',source,{
                 'Content-Type':'application/octet-stream','Content-Length':str(Path(payload).stat().st_size),
                 'X-Paas-Restore-Spec':base64.urlsafe_b64encode(json.dumps(spec).encode()).decode()},timeout=960)
 
-    def restore_native_database(self,account_id,spec,payload):
+    def restore_native_database(self,account_id,spec,payload,*,kind='database'):
         with Path(payload).open('rb') as source:
-            return self.request('POST','/v1/databases/'+spec['resource_id']+'/restore',source,{
+            return self.request('POST','/v1/'+kind+'s/'+spec['resource_id']+'/restore',source,{
                 'Content-Type':'application/octet-stream','Content-Length':str(Path(payload).stat().st_size),
                 'X-Paas-Restore-Spec':base64.urlsafe_b64encode(json.dumps(spec|{'account_id':account_id}).encode()).decode()},timeout=960)
 

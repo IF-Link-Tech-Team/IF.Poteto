@@ -35,6 +35,7 @@ class Settings:
     platform_builds: bool = False
     platform_cpu_limit: float = 6
     legacy_vm_accounting: bool = False
+    native_volume_projects: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not valid_domain(self.domain):
@@ -50,7 +51,7 @@ class Settings:
                 for project in self.static_artifacts)
         ):
             raise ValueError('static_artifacts must be a boolean or a list of project IDs')
-        for name in ('sandbox_projects', 'sandbox_sleep_projects', 'prebuilt_image_projects'):
+        for name in ('sandbox_projects', 'sandbox_sleep_projects', 'prebuilt_image_projects', 'native_volume_projects'):
             projects = getattr(self, name)
             if not isinstance(projects, (tuple, list)) or not all(
                 isinstance(project, str) and re.fullmatch(r'[a-f0-9]{24}', project) for project in projects
@@ -107,7 +108,7 @@ class Settings:
                 and config['runtime'] in {'node', 'dockerfile', 'image'} and config['memory_mb'] >= 256
                 and (not selected or config['runtime'] == 'image' or restored or self.platform_build_enabled(config, personal=personal))
                 and (not config.get('sleep') or selected or project in self.sandbox_sleep_projects)
-                and not config.get('volume_id')
+                and (not config.get('volume_id') or (selected and project in self.native_volume_projects))
                 and (not config.get('database_id') or (selected and self.native_databases))
                 and (not config.get('migration_command') or (selected and self.native_databases and bool(config.get('database_id')))))
 
@@ -137,7 +138,8 @@ class Settings:
                    personal_workspaces=runtime.get('personal_workspaces', False),
                    preview_protection=runtime.get('preview_protection', False),
                    platform_cpu_limit=runtime.get('platform_cpu_limit', 6),
-                   legacy_vm_accounting=runtime.get('legacy_vm_accounting', False))
+                   legacy_vm_accounting=runtime.get('legacy_vm_accounting', False),
+                   native_volume_projects=runtime.get('native_volume_projects', ()))
 
     @property
     def platform_limits(self):

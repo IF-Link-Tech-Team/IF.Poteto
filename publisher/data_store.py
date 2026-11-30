@@ -2,7 +2,7 @@
 import json
 import secrets
 import time
-from publisher.store import NATIVE_DATABASE_DRIVER, PREVIEW_DATA_SCOPE, PREVIEW_SCOPE, Problem, ident
+from publisher.store import NATIVE_DATABASE_DRIVER, NATIVE_VOLUME_DRIVER, PREVIEW_DATA_SCOPE, PREVIEW_SCOPE, Problem, ident
 
 
 class DataStore:
@@ -32,11 +32,6 @@ class DataStore:
     def create(self, actor, project_id, kind, stage):
         with self.store.connection() as db:
             project = self.project(db, actor, project_id, self.scope(kind), stage)
-            if project['preview_mode'] == 'isolated':
-                if kind != 'database' or (stage == 'production' and not self.store.settings.personal_production):
-                    raise Problem(422, 'Personal projects require enabled native databases; production data needs personal_production')
-                if not self.store.settings.native_databases or not self.store.settings.personal_previews:
-                    raise Problem(503, 'Native preview databases are not enabled on this platform')
             resource_id=self.allocate(db,actor['account_id'],project_id,kind,stage)
             job_id,now=ident(),time.time()
             db.execute('INSERT INTO jobs(id,project_id,kind,resource_id,created,updated,preview_access) VALUES(?,?,?,?,?,?,?)',(job_id,project_id,kind+'-create',resource_id,now,now,stage=='preview'))
@@ -48,16 +43,23 @@ class DataStore:
         if personal is None:
             raise Problem(404, 'Project not found')
         native = personal['preview_mode'] == 'isolated'
-        if native and (not self.store.settings.native_databases or not self.store.settings.personal_previews
-                       or kind != 'database' or (stage == 'production' and not self.store.settings.personal_production)):
-            raise Problem(422, 'This personal project cannot allocate the requested data resource')
-        driver = NATIVE_DATABASE_DRIVER if native else None
+        settings = self.store.settings
+        driver = None
+        if native:
+            if stage == 'production' and not settings.personal_production:
+                raise Problem(422, 'Personal production data is not enabled')
+            if kind == 'volume' and project not in settings.native_volume_projects:
+                raise Problem(422, 'Persistent volumes are not enabled for this personal project')
+            if not settings.personal_previews or (kind == 'database' and not settings.native_databases):
+                raise Problem(503, 'Native preview databases are not enabled on this platform' if kind == 'database'
+                              else 'Native volumes are not enabled on this platform')
+            driver = NATIVE_DATABASE_DRIVER if kind == 'database' else NATIVE_VOLUME_DRIVER
         if db.execute('SELECT 1 FROM data_resources WHERE project_id=? AND kind=? AND stage=?',(project,kind,stage)).fetchone():
             raise Problem(409,'This project already has that data resource; inspect or retry it')
         count=db.execute('SELECT count(*) FROM data_resources r JOIN projects p ON r.project_id=p.id WHERE p.account_id=? AND r.kind=?',(account,kind)).fetchone()[0]
         if count>=(2 if kind=='database' else 3):raise Problem(429,'Account data resource quota reached')
         if kind=='database':self.store.check_runtime_capacity(db,account,{'memory_mb':256,'cpus':0.25},driver=driver)
-        elif self.store.settings.legacy_vm_accounting:
+        elif driver is None and self.store.settings.legacy_vm_accounting:
             self.store.check_runtime_capacity(db,account,{'memory_mb':0,'cpus':0},driver=driver)
         resource,now=ident(),time.time()
         definition={'admin_password':secrets.token_urlsafe(36),'app_password':secrets.token_urlsafe(36)} if kind=='database' else {}
@@ -79,8 +81,9 @@ class DataStore:
             if resource['state'] != 'ready':
                 raise Problem(409,'Data resource is not ready')
             personal = db.execute('SELECT preview_mode FROM projects WHERE id=?',(project_id,)).fetchone()['preview_mode']=='isolated'
-            if personal and resource['runtime_driver'] != NATIVE_DATABASE_DRIVER:
-                raise Problem(409,'Personal previews require a native database binding')
+            expected = NATIVE_DATABASE_DRIVER if kind == 'database' else NATIVE_VOLUME_DRIVER
+            if personal and resource['runtime_driver'] != expected:
+                raise Problem(409,'Personal releases require a native data binding')
             if kind == 'database':
                 password = self.store.unseal(resource['definition'])['app_password']
                 environment['DATABASE_URL'] = f'postgresql://app:{password}@db-{resource_id}:5432/app'
@@ -112,9 +115,10 @@ class DataStore:
 
     @staticmethod
     def view(row):
-        native = row['runtime_driver'] == NATIVE_DATABASE_DRIVER
+        disk = {NATIVE_DATABASE_DRIVER: {'scope':'dedicated database','gib':2},
+                NATIVE_VOLUME_DRIVER: {'scope':'dedicated volume','gib':1}}
         return {key:row[key] for key in ['id','project_id','kind','stage','state','error','created','updated','runtime_driver']} | {
             'engine':'postgresql-16' if row['kind']=='database' else 'filesystem',
             'persistence':'independent of release deletion and app sleep',
-            'disk_limit':{'scope':'dedicated database' if native else 'shared tenant VM','gib':2 if native else 12},
+            'disk_limit':disk.get(row['runtime_driver'], {'scope':'shared tenant VM','gib':12}),
             'connection':'DATABASE_URL injected into explicitly bound dynamic releases' if row['kind']=='database' else 'Mounted at /data; PAAS_DATA_DIR injected'}

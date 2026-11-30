@@ -1,0 +1,14 @@
+[Unit]
+Description=Mount bounded Poteto application volumes before Docker starts
+After=local-fs.target
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/paas-execution
+ExecStart=/usr/bin/python3 -m execution.native_volume
+TimeoutStartSec=180
+
+[Install]
+WantedBy=docker.service

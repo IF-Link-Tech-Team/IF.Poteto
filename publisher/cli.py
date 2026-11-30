@@ -311,7 +311,7 @@ def main(prog="poteto"):
     sign_in.add_argument("--manage-previews", action="store_true", help="Explicitly authorize cleanup of your unpublished previews, never production or persistent data")
     sign_in.add_argument("--manage-env", action="store_true", help="Allow managing preview environment variables, never production values")
     sign_in.add_argument("--allow-web", action="store_true", help="Allow previews to opt into public HTTP/HTTPS access; private networks remain blocked")
-    sign_in.add_argument("--manage-data", action="store_true", help="Allow managing preview databases, never production data")
+    sign_in.add_argument("--manage-data", action="store_true", help="Allow managing enabled preview databases and volumes, never production data")
     sign_in.add_argument('--production', action='store_true', help='Authorize production publishing, rollback and release cleanup for your personal project')
     sign_in.add_argument('--manage-project', action='store_true', help='With --production, also manage project environments, data, backups and project deletion')
     sign_in.add_argument('--manage-workspace', action='store_true', help='With --production, manage your own projects and issue project-scoped Agent/CI tokens')

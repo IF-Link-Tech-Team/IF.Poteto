@@ -22,7 +22,7 @@ from publisher.data_backend import DataBackend
 from publisher.data_store import DataStore
 from publisher.models import Input
 from publisher.project_bundle import BUNDLE_LIMIT,DATA_LIMIT,ID,BundleError,open_zip,unpack_bundle
-from publisher.store import ARTIFACT_DRIVER,SANDBOX_DRIVER,NATIVE_DATABASE_DRIVER,PREVIEW_SCOPE,PREVIEW_ENV_SCOPE,PREVIEW_DATA_SCOPE,PREVIEW_WEB_SCOPE,Problem,encode,ident
+from publisher.store import ARTIFACT_DRIVER,SANDBOX_DRIVER,NATIVE_DATABASE_DRIVER,NATIVE_VOLUME_DRIVER,PREVIEW_SCOPE,PREVIEW_ENV_SCOPE,PREVIEW_DATA_SCOPE,PREVIEW_WEB_SCOPE,Problem,encode,ident
 from publisher.transfer_wire import CHUNK
 
 TTL=86400
@@ -77,10 +77,10 @@ def create(store,actor,project_id,body):
         personal = project['preview_mode'] == 'isolated'
         if personal and body.target=='production' and not store.settings.personal_production:
             raise Problem(422, 'Personal production restore is not enabled')
-        if personal and 'volume' in body.kinds:
-            raise Problem(422, 'Personal projects do not support volume resources')
-        if body.target=='preview' and (project['preview_mode']!='isolated' or 'volume' in body.kinds):
-            raise Problem(422,'Preview restore requires a personal project without volume resources')
+        if personal and 'volume' in body.kinds and project_id not in store.settings.native_volume_projects:
+            raise Problem(422, 'Persistent volumes are not enabled for the destination project')
+        if body.target=='preview' and not personal:
+            raise Problem(422,'Preview restore requires a personal project')
         if personal and (not store.settings.personal_previews or ('database' in body.kinds and not store.settings.native_databases)):
             raise Problem(503,'The requested preview restore runtime is not enabled')
         for scope in scopes(body.kinds,body.target):store.permit(actor,scope,project_id)
@@ -348,7 +348,7 @@ def allocate(worker,job,row,manifest,account,source_size,expanded):
         if not preview and config['target']=='preview' and (config.get('database_id') or config.get('volume_id')):
             raise BundleError('A preview with data cannot become the imported production release')
         if preview and (config['target']!='preview' or manifest.project_environment or
-                        any(r.stage!='preview' or r.kind!='database' for r in manifest.resources)):
+                        any(r.stage!='preview' for r in manifest.resources)):
             raise BundleError('Preview restore cannot include production configuration, environment or data')
         if personal and config.get('outbound_network')=='web' and (not row['web_access'] or not store.settings.sandbox_web):
             raise BundleError('Restoring web access requires explicit web permission and an enabled platform')
@@ -418,8 +418,13 @@ def apply(worker,job,row,project,stage):
             payload=stage/'resource.bin'
             try:
                 resource_payload(content/'data.zip',resource,payload);worker.check()
-                restore=data.client.restore_native_database if target['runtime_driver']==NATIVE_DATABASE_DRIVER else data.client.restore_data
-                restore(account,{'operation':operation,'project_id':project['id'],'resource_id':target['id'],'kind':resource.kind},payload)
+                spec = {'operation':operation,'project_id':project['id'],'resource_id':target['id'],'kind':resource.kind}
+                if target['runtime_driver'] == NATIVE_VOLUME_DRIVER:
+                    data.client.restore_native_database(account,spec | {'stage':resource.stage},payload,kind='volume')
+                elif target['runtime_driver'] == NATIVE_DATABASE_DRIVER:
+                    data.client.restore_native_database(account,spec,payload)
+                else:
+                    data.client.restore_data(account,spec,payload)
             finally:payload.unlink(missing_ok=True)
             with store.connection() as db:
                 worker.guard(db)

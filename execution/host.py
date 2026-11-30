@@ -21,7 +21,7 @@ import tarfile
 import tempfile
 import time
 
-from execution import builder_profile, native_archive, native_build, native_database, prebuilt_image, sandbox
+from execution import builder_profile, native_archive, native_build, native_database, native_volume, prebuilt_image, sandbox
 
 ROOT = Path(os.environ.get("PAAS_EXEC_ROOT", "/srv/ovh-paas-execution"))
 RESTORES = Path('/srv/ovh-paas-platform/restore')
@@ -418,8 +418,9 @@ def retire_runtime(account, phase):
             for spec in (ROOT/'builds').glob('*/spec.json'):
                 if json.loads(spec.read_text())['account_id'] == account:
                     raise ExecutionError('Tenant still owns a build; remove it through project cleanup first')
-            if any(record['account_id'] == account for record in native_database.records(ROOT)):
-                raise ExecutionError('Tenant still owns a database; remove it through project cleanup first')
+            if any(record['account_id'] == account for record in native_database.records(ROOT)) or any(
+                    volume.owner['account_id'] == account for volume in native_volume.records(ROOT)):
+                raise ExecutionError('Tenant still owns a database or volume; remove it through project cleanup first')
             with lock('placements'):
                 record = placement_for_retirement(placements(), account)
             if record:
@@ -951,30 +952,44 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 try:stream.close()
                 except BrokenPipeError:pass
 
-    def native_archive_stream(self, resource, action):
+    def native_archive_stream(self, resource, action, *, volume=False):
+        from execution import native_volume_archive
+        archive = native_volume_archive if volume else native_archive
+        module = archive.__name__
         size=int(self.headers.get('Content-Length','0'))
         if action=='dump':
             if not 0<size<=4096:
                 raise ValueError('Invalid native database snapshot request')
             body=json.loads(self.rfile.read(size))
         else:
-            if self.headers.get('Content-Type')!='application/octet-stream' or not 0<size<=native_archive.LIMIT:
+            if self.headers.get('Content-Type')!='application/octet-stream' or not 0<size<=archive.LIMIT:
                 raise ValueError('Invalid native database restore upload')
             body=json.loads(base64.urlsafe_b64decode(self.headers.get('X-Paas-Restore-Spec','')))
+        stage = body.get('stage') if volume else None
         body={key:checked_id(body[key]) for key in ('account_id','project_id','operation')}
         body['resource_id']=checked_id(resource)
+        if volume:
+            if stage not in {'preview','production'}:raise ValueError('Invalid volume snapshot stage')
+            body['stage'] = stage
         unit='paas-native-'+action+'-'+body['operation']+'.service'
-        with active_account(body['account_id']), lock('native-data-'+resource):
+        with active_account(body['account_id']), lock('native-data-'+resource), (
+                lock('sandbox-placements') if volume else nullcontext()):
             config=json.loads((ROOT/'config.json').read_text())
-            database, _=native_archive.database(ROOT,config,body)
-            if action=='restore' and database.read().get('import_id')!=body['operation']:
-                raise ValueError('Restore database is not owned by this import')
-            cleanup=shlex.join(['/usr/bin/python3','-m','execution.native_archive','finish-'+action,
-                               body['account_id'],body['project_id'],resource,body['operation']])
+            if volume:
+                value = archive.volume(ROOT,config,body)
+                if action == 'restore' and value.definition_record().get('import_id') != body['operation']:
+                    raise ValueError('Restore volume is not owned by this import')
+            else:
+                database, _=native_archive.database(ROOT,config,body)
+                if action=='restore' and database.read().get('import_id')!=body['operation']:
+                    raise ValueError('Restore database is not owned by this import')
+            cleanup=shlex.join(['/usr/bin/python3','-m',module,'finish-'+action,
+                               body['account_id'],body['project_id'],resource,body['operation']]
+                               + ([stage] if volume else []))
             command=['systemd-run','--quiet','--pipe','--wait','--collect','--unit='+unit,
                      '--property=WorkingDirectory='+str(CODE),'--property=RuntimeMaxSec='+('900' if action=='restore' else '360'),
                      '--property=TimeoutStopSec=45','--property=UMask=0077','--property=MemoryMax=192M',
-                     '--property=ExecStopPost='+cleanup,'/usr/bin/python3','-m','execution.native_archive',action]
+                     '--property=ExecStopPost='+cleanup,'/usr/bin/python3','-m',module,action]
             process=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
             try:
                 self.connection.settimeout(120)
@@ -997,7 +1012,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 total=0
                 while chunk:=process.stdout.read(1024**2):
                     total+=len(chunk)
-                    if total>native_archive.LIMIT+16*1024**2:raise ExecutionError('Native snapshot exceeds its size limit')
+                    if total>archive.LIMIT+16*1024**2:raise ExecutionError('Native snapshot exceeds its size limit')
                     self.wfile.write(f'{len(chunk):x}\r\n'.encode());self.wfile.write(chunk);self.wfile.write(b'\r\n')
                 if process.wait(timeout=45):
                     raise ExecutionError('Native database snapshot failed')
@@ -1052,8 +1067,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         leases=ExitStack()
         try:
             parts = self.path.strip("/").split("/")
-            if len(parts)==4 and parts[:2]==['v1','databases'] and parts[3] in {'snapshot','restore'}:
-                return self.native_archive_stream(checked_id(parts[2]),'dump' if parts[3]=='snapshot' else 'restore')
+            if len(parts)==4 and parts[0]=='v1' and parts[1] in {'databases','volumes'} and parts[3] in {'snapshot','restore'}:
+                return self.native_archive_stream(checked_id(parts[2]),'dump' if parts[3]=='snapshot' else 'restore',
+                                                  volume=parts[1]=='volumes')
             if len(parts)==4 and parts[:2]==['v1','runtimes'] and parts[3] in {'prepare-retirement','commit-retirement'}:
                 return self.response(200,retire_runtime(parts[2],parts[3].split('-')[0]))
             if len(parts)>=3 and parts[:2]==['v1','runtimes']:
@@ -1088,7 +1104,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.response(404, {"error": "Unknown execution operation"})
             resource_id = checked_id(parts[2])
             size = int(self.headers.get("Content-Length", "0"))
-            if parts[1] in {"sandboxes", "databases"}:
+            if parts[1] in {"sandboxes", "databases", "volumes"}:
                 if not 0 < size <= 400 * 1024:
                     raise ValueError("Invalid sandbox request size")
                 self.connection.settimeout(15)
@@ -1098,6 +1114,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     config = json.loads((ROOT / "config.json").read_text())
                     if parts[1] == 'databases':
                         return self.response(200, native_database.operation(ROOT, config, resource_id, body,
+                                                                           admit=lambda size: admit_space(incoming=size)))
+                    if parts[1] == "volumes":
+                        return self.response(200, native_volume.operation(ROOT, config, resource_id, body,
                                                                            admit=lambda size: admit_space(incoming=size)))
                     return self.response(200, sandbox.operation(ROOT, config, resource_id, body, status))
             if parts[1] == "runtimes":

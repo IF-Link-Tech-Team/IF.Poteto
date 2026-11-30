@@ -88,7 +88,7 @@ class CliLogin:
             return {"issuer": ISSUER, "client_id": self.client_id, "preview_management": True,
                     "preview_environment": True, "web_egress": store.settings.sandbox_web,
                     "platform_builds": store.settings.platform_builds,
-                    "preview_data": store.settings.native_databases,
+                    "preview_data": store.settings.native_databases or bool(store.settings.native_volume_projects),
                     "production_publishing": store.settings.personal_production and store.settings.personal_previews,
                     'project_selection': store.settings.personal_workspaces and store.settings.personal_previews,
                     'workspace_management': store.settings.personal_workspaces and store.settings.personal_production and store.settings.personal_previews}

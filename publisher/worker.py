@@ -149,6 +149,8 @@ class Worker:
                     self.deploy(job, deployment)
             elif job["kind"] in {"promote", "rollback"}:
                 self.check()
+                if self.uses_native_volume(deployment):
+                    self.backend.start_sandbox(deployment, volume_switch=job['id'])
                 self.backend.promote(deployment)
                 self.commit_production(deployment)
                 self.log(deployment, job["kind"] + " completed")
@@ -188,6 +190,7 @@ class Worker:
             self.log(deployment, str(error))
         except Cancelled:
             try:
+                self.recover_volume(job, deployment)
                 self.backend.cancel(deployment)
                 self.state(deployment['id'], 'cancelled', error=None, backend_id=None)
                 self.log(deployment, 'Deployment cancelled; build and runtime resources removed')
@@ -211,6 +214,11 @@ class Worker:
                     self.guard(db, cancel=False)
             except LeaseLost:
                 return True
+            try:
+                self.recover_volume(job, deployment)
+            except (BackendError, ExecutionFailure, ObservationUnavailable) as recovery:
+                self.log(deployment, str(recovery))
+                message += '; previous volume writer recovery did not finish'
             self.log(deployment, message)
             if job["kind"] == "deploy":
                 self.state(deployment["id"], "failed", error=message)
@@ -309,6 +317,20 @@ class Worker:
         else:
             raise BackendError('Unsupported managed data job')
 
+    @staticmethod
+    def uses_native_volume(deployment):
+        return (deployment and deployment.get('runtime_driver') == SANDBOX_DRIVER
+                and bool(json.loads(deployment['config']).get('volume_id')))
+
+    def recover_volume(self, job, deployment):
+        if job['kind'] in {'deploy','promote','rollback'} and self.uses_native_volume(deployment):
+            with self.store.connection() as db:
+                self.guard(db, cancel=False)
+                previous = db.execute('SELECT current_deployment FROM projects WHERE id=?', (deployment['project_id'],)).fetchone()
+            if previous and previous['current_deployment'] == deployment['id']:
+                return  # The serving production release was already committed.
+            self.backend.recover_volume_writer(deployment, job['id'])
+
     def deploy(self, job, deployment, *, imported=None):
         config = json.loads(deployment["config"])
         if deployment['state'] == 'activating':
@@ -325,10 +347,12 @@ class Worker:
         if sandbox:
             self.state(deployment['id'], 'building')
             archive = self.store.settings.root / 'artifacts' / f"{deployment['id']}.tar.gz"
+            volume = {'volume_switch':job['id']} if self.uses_native_volume(deployment) else {}
             self.backend.publish_sandbox(deployment, archive, lambda text: self.log(deployment, text), self.check,
                                          before_migrate=lambda:self.state(deployment['id'],'migrating'),
                                          skip_migration=bool(imported and imported.get('skip_migration')),
-                                         **({'imported': imported} if imported and imported.get('image_path') is not None else {}))
+                                         **({'imported': imported} if imported and imported.get('image_path') is not None else {}),
+                                         **volume)
             self.state(deployment['id'], 'deploying', backend_id=SANDBOX_DRIVER)
         elif artifact:
             archive = self.store.settings.root / 'artifacts' / f"{deployment['id']}.tar.gz"

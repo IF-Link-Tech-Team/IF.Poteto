@@ -10,7 +10,7 @@ import subprocess
 import sys
 from execution.host import admit_space, checked_id, unit_state, write_json
 from publisher.archive import unpack
-from execution import native_snapshot
+from execution import native_snapshot, native_volume
 
 ROOT=Path('/srv/ovh-paas-platform/restore')
 CODE=Path('/opt/paas-execution')
@@ -79,8 +79,22 @@ def extract(operation):
         if manifest['format']!='ovh-paas-platform/3' or manifest.get('native_database_format')!=native_snapshot.FORMAT:
             raise ValueError('Unsupported native database snapshot format')
         native_snapshot.validate(destination/'platform/executor/native-databases',databases)
+    volumes = manifest.get('native_volumes', [])
+    if (not isinstance(volumes, list) or any(not isinstance(v, dict) or 'resource_id' not in v for v in volumes)
+            or len({checked_id(v['resource_id']) for v in volumes}) != len(volumes)):
+        raise ValueError('Invalid native volume snapshot inventory')
+    for item in volumes:
+        volume = native_volume.VolumeStorage(destination/'platform/executor/state',item['resource_id'],
+                                             item['account_id'],item['project_id'],item['stage'])
+        if item != volume.owner | {'writer':item.get('writer')} or volume.definition_record()['phase'] != 'ready':
+            raise ValueError('Invalid native volume snapshot ownership or capacity')
+        if item['writer'] is not None:
+            checked_id(item['writer'])
+        if volume.image.is_symlink() or not volume.image.is_file() or volume.image.stat().st_size != item['bytes']:
+            raise ValueError('Native volume snapshot filesystem is missing or truncated')
     (path/'incoming.tar.gz').unlink()
-    write_json(path/'status.json',state|{'state':'extracted','vms':manifest['vms'],'native_databases':databases})
+    write_json(path/'status.json',state|{'state':'extracted','vms':manifest['vms'],'native_databases':databases,
+                                       'native_volumes':volumes})
 
 
 def restore_native(operation):

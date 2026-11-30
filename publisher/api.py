@@ -191,6 +191,7 @@ def create_app(settings=None):
         with store.connection() as db:
             project = store.project(db, user, project_id, 'deployments:read', allow_preview=True)
         personal = project['preview_mode'] == 'isolated'
+        volumes = personal and settings.personal_previews and project_id in settings.native_volume_projects
         image = {'runtime': 'image', 'target': 'preview', 'memory_mb': 256, 'sleep': personal}
         return {'project_id': project_id, 'preview_mode': project['preview_mode'],
                 'enabled': settings.personal_previews if personal else True,
@@ -208,11 +209,16 @@ def create_app(settings=None):
                 'preview_database': {'enabled': settings.native_databases and settings.personal_previews if personal else True,
                                      'driver': 'native-postgres' if personal else 'tenant-vm',
                                      'authorized': bool({'*', 'databases:write', PREVIEW_DATA_SCOPE} & set(user['scopes']))},
+                'persistent_volume': {'enabled': volumes if personal else True, 'mount_path': '/data',
+                                      'limit_gib': 1 if volumes else None,
+                                      'production_enabled': (volumes and settings.personal_production) if personal else True,
+                                      'authorized': bool({'*', 'storage:write', PREVIEW_DATA_SCOPE} & set(user['scopes']))},
                 'platform_builds': {'enabled': settings.platform_builds, 'local_docker_required': False},
                 'web_egress': {'enabled': settings.sandbox_web,
                                'authorized': bool({'*', 'deployments:write', PREVIEW_WEB_SCOPE} & set(user['scopes'])),
                                'ports': [80, 443], 'private_networks': False},
-                'limitations': ['Outbound network requires explicit web permission', 'No volume binding', 'No tenant VM fallback'] if personal else []}
+                'limitations': (['Outbound network requires explicit web permission', 'No tenant VM fallback']
+                                + ([] if volumes else ['No volume binding'])) if personal else []}
 
     @app.patch('/v1/projects/{project_id}',tags=['Projects'])
     def rename_project(project_id: str,body: ProjectInput,user=Depends(actor)):

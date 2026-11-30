@@ -254,7 +254,8 @@ class Dokploy:
         return self.execution_client().sandbox(deployment['id'], self.account(deployment),
                                                deployment['project_id'], action, **fields)
 
-    def publish_sandbox(self, deployment, archive, log, check, *, before_migrate=None, skip_migration=False, imported=None):
+    def publish_sandbox(self, deployment, archive, log, check, *, before_migrate=None, skip_migration=False, imported=None,
+                        volume_switch=None):
         config = json.loads(deployment['config'])
         personal = deployment.get('preview_mode') == 'isolated'
         if not self.settings.sandbox_enabled(deployment['project_id'], config, personal=personal,
@@ -268,6 +269,14 @@ class Dokploy:
             if before_migrate:
                 before_migrate()
             DataBackend(self).migrate(deployment,self.account(deployment),check,log)
+        check()
+        self.start_sandbox(deployment, volume_switch=volume_switch)
+        check()
+        log('Started the ' + config['target'] + ' in gVisor; no tenant runtime VM')
+
+    def start_sandbox(self, deployment, *, volume_switch=None):
+        config = json.loads(deployment['config'])
+        personal = deployment.get('preview_mode') == 'isolated'
         port = config['port']
         wake = {'sleep': True, 'hostname': self.hostname(deployment), 'health_check': config['health_check']} if config['sleep'] else {}
         if personal:
@@ -276,11 +285,22 @@ class Dokploy:
             wake['outbound_network'] = 'web'
         if config.get('database_id'):
             wake['database_id'] = config['database_id']
+        if config.get('volume_id'):
+            wake |= {'volume_id':config['volume_id'],'volume_stage':config['target'],'volume_switch':volume_switch}
         record = self.sandbox_action(deployment, 'start', port=port, memory_mb=config['memory_mb'],
                                      cpus=config['cpus'], environment=self.runtime_environment(deployment, port), **wake)
-        check()
         self.forward_route(deployment, record)
-        log('Started the ' + config['target'] + ' in gVisor; no tenant runtime VM')
+
+    def recover_volume_writer(self, deployment, operation):
+        previous = self.sandbox_action(deployment, 'volume-abort', volume_switch=operation)['previous']
+        if not previous:
+            return
+        with self.store.connection() as db:
+            row = db.execute("""SELECT d.*,p.app_domain,p.preview_mode FROM deployments d JOIN projects p ON p.id=d.project_id
+                WHERE d.id=? AND d.project_id=? AND d.state='ready'""", (previous, deployment['project_id'])).fetchone()
+        if not row:
+            raise BackendError('Previous volume writer is unavailable; restore it before retrying')
+        self.start_sandbox(dict(row), volume_switch=operation)
 
     def health(self, deployment, timeout=120, check=None):
         deadline = time.monotonic() + timeout

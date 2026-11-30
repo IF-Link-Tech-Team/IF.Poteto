@@ -36,13 +36,16 @@ def atomic_json(path, value):
 
 
 class DatabaseStorage:
+    namespace = 'native-databases'
+    provisioning_files = ()
+
     def __init__(self, root, resource_id, account_id, project_id, *, limit_mib=2048):
         if any(not isinstance(value, str) or not ID.fullmatch(value)
                for value in (resource_id, account_id, project_id)):
             raise ValueError('Use owned 24-character database identifiers')
         if type(limit_mib) is not int or not 64 <= limit_mib <= 8192:
             raise ValueError('Database storage limit must be 64 through 8192 MiB')
-        self.directory = Path(root) / 'native-databases' / resource_id
+        self.directory = Path(root) / self.namespace / resource_id
         self.metadata = self.directory / 'storage.json'
         self.image = self.directory / 'data.img'
         self.mountpoint = self.directory / 'data'
@@ -98,7 +101,7 @@ class DatabaseStorage:
             raise ValueError('Database storage directory must not be a link')
         self.directory.mkdir(mode=0o700, exist_ok=True)
         if not self.metadata.exists():
-            if any(self.directory.iterdir()):
+            if any(path.name not in self.provisioning_files for path in self.directory.iterdir()):
                 raise ValueError('Refusing to adopt an unowned database directory')
             atomic_json(self.metadata, self.owner | {'uuid': str(uuid.uuid4()), 'phase': 'creating'})
         record = self.record()

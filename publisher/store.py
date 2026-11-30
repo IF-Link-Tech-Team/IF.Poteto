@@ -42,6 +42,7 @@ PREVIEW_SCOPES = {PREVIEW_SCOPE, PREVIEW_MANAGE_SCOPE, PREVIEW_ENV_SCOPE, PREVIE
 ARTIFACT_DRIVER = "static-artifact"
 SANDBOX_DRIVER = "gvisor"
 NATIVE_DATABASE_DRIVER = "native-postgres"
+NATIVE_VOLUME_DRIVER = "native-volume"
 SCOPES = {"projects:read", "projects:write", "deployments:read", "deployments:write", "env:write", "databases:write", "storage:write", "tokens:write", "exports:write", "imports:write"} | PREVIEW_SCOPES
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
@@ -468,7 +469,7 @@ class Store:
             if (config['runtime'] not in {'static', 'image'} or config.get('build_command')) and not platform_build:
                 raise Problem(422, 'Build this personal project on your computer or CI with poteto deploy --local-build')
             if (config['runtime'] == 'image' or (platform_build and config['runtime'] != 'static')) and not self.settings.sandbox_enabled(project_id, config, personal=True):
-                raise Problem(422, 'Personal images need at least 256 MiB and an enabled target; only enabled native database bindings are supported')
+                raise Problem(422, 'Personal images need at least 256 MiB, an enabled target and supported data bindings')
         if config['runtime'] == 'image' and not personal and project_id not in self.settings.prebuilt_image_projects:
             raise Problem(403, "Prebuilt image deployment is not enabled for this project")
         if platform_build:

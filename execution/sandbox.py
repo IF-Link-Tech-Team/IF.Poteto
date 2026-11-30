@@ -45,7 +45,7 @@ def validate(spec):
     if (type(memory) is not int or not 256 <= memory <= 1024
             or type(cpu) not in (int, float) or not math.isfinite(cpu) or not 0.1 <= cpu <= 1
             or type(port) is not int or not 1024 <= port <= 65535
-            or not isinstance(env, dict) or len(env) > (104 if spec.get('database_id') else 103)
+            or not isinstance(env, dict) or len(env) > 103 + bool(spec.get('database_id')) + bool(spec.get('volume_id'))
             or not all(isinstance(k, str) and ENV.fullmatch(k) and isinstance(v, str)
                        and len(v) <= 16384 and "\x00" not in v for k, v in env.items())):
         raise ValueError("Invalid sandbox preview configuration (minimum memory: 256 MiB)")
@@ -114,12 +114,12 @@ class DockerSocket(http.client.HTTPConnection):
         self.sock.connect("/var/run/docker.sock")
 
 
-def create(name, image, port, host_port, memory, cpu, env, ownership, *, wake=None, dns=None, database=None):
+def create(name, image, port, host_port, memory, cpu, env, ownership, *, wake=None, dns=None, database=None, volume=None):
     key = f"{port}/tcp"
     body = {
         "Image": image, "User": "10001:10001", "Tty": True,
         "Env": [k + "=" + v for k, v in env.items()],
-        "Labels": ownership | {"sablier.enable": str(bool(wake)).lower(),
+        "Labels": {"poteto.sandbox.volume": ""} | ownership | {"sablier.enable": str(bool(wake)).lower(),
                                "sablierapp.dev/enable": str(bool(wake)).lower(),
                                "sablier.group": name, "sablierapp.dev/group": name},
         "ExposedPorts": {key: {}}, "Healthcheck": {"Test": ["NONE"]},
@@ -145,6 +145,9 @@ def create(name, image, port, host_port, memory, cpu, env, ownership, *, wake=No
                                "StartPeriod": 2_000_000_000, "Retries": 30}
         body["HostConfig"].setdefault("Mounts", []).append({"Type": "bind", "Source": str(sandbox_wake.HEALTHCHECK),
                                                          "Target": "/poteto-healthcheck", "ReadOnly": True})
+    if volume:
+        body['HostConfig'].setdefault('Mounts', []).append({'Type':'bind', 'Source':str(volume.data), 'Target':'/data',
+            'ReadOnly':False, 'BindOptions':{'Propagation':'rprivate', 'NonRecursive':True}})
     conn = DockerSocket("localhost", timeout=25)
     try:
         conn.request("POST", "/containers/create?name=" + name, json.dumps(body).encode(),
@@ -166,16 +169,18 @@ def observe(container, spec):
     if spec.get('outbound_network') == 'web':
         if limits.get('Dns') != spec['dns']:
             raise ValueError('Sandbox DNS configuration does not match')
-        expected_mounts['/etc/resolv.conf'] = str(sandbox_network.RESOLV)
+        expected_mounts['/etc/resolv.conf'] = (str(sandbox_network.RESOLV), False)
     if spec.get("sleep"):
-        expected_mounts['/poteto-healthcheck'] = str(sandbox_wake.HEALTHCHECK)
+        expected_mounts['/poteto-healthcheck'] = (str(sandbox_wake.HEALTHCHECK), False)
         test = ["CMD", "/poteto-healthcheck", f"http://127.0.0.1:{port}" + spec["health_check"]]
         if container["Config"]["Healthcheck"]["Test"] != test:
             raise ValueError("Sandbox readiness probe is not isolated")
+    if spec.get('volume'):
+        expected_mounts['/data'] = (str(spec['volume'].data), True)
     mounts = container.get('Mounts', [])
     if len({mount.get('Destination') for mount in mounts}) != len(expected_mounts) or len(mounts) != len(expected_mounts) or any(
-            mount.get('Type', 'bind') != 'bind' or mount.get('RW')
-            or expected_mounts.get(mount.get('Destination')) != mount.get('Source') for mount in mounts):
+            mount.get('Type', 'bind') != 'bind' or expected_mounts.get(mount.get('Destination')) !=
+            (mount.get('Source'), bool(mount.get('RW'))) for mount in mounts):
         raise ValueError('Sandbox host mounts do not match its platform-owned files')
     if spec.get('database'):
         database = spec['database']
@@ -247,7 +252,7 @@ def operation(root, config, release, body, build_status):
     if action in {'migrate','stop-migration'}:
         from execution import sandbox_migration
         return sandbox_migration.operation(root,config,release,body,build_status)
-    if action not in {"start", "inspect", "logs", "delete"}:
+    if action not in {"start", "inspect", "logs", "delete", "volume-abort"}:
         raise ValueError("Invalid sandbox operation")
     records = root / "sandboxes"
     records.mkdir(mode=0o700, exist_ok=True)
@@ -257,6 +262,15 @@ def operation(root, config, release, body, build_status):
         raise ValueError("Sandbox does not belong to this project")
     expected = labels(release, account, project)
     name = "poteto-sbx-" + release
+    from execution import native_volume
+    if action == 'volume-abort':
+        if not receipt or not receipt.get('volume_id') or not body.get('volume_switch') or receipt.get('volume_switch') != body['volume_switch']:
+            return {'previous': None}
+        volume = native_volume.binding(root, config, receipt['volume_id'], account, project, receipt['volume_stage'])
+        holder = native_volume.attached(root, volume)
+        if holder and holder[0] == release:
+            native_volume.park(root, config, holder)
+        return {'previous': receipt.get('volume_previous')}
     if action == "start":
         from execution.sandbox_migration import completed_image
         migration_image = completed_image(root,release,account,project)
@@ -274,6 +288,13 @@ def operation(root, config, release, body, build_status):
         if body.get('database_id'):
             from execution.native_database import binding
             database = binding(root, config, body['database_id'], account, project)
+        volume_id = body.get('volume_id')
+        volume = None
+        if volume_id:
+            if not personal or not isinstance(body.get('volume_switch'), str) or not ID.fullmatch(body['volume_switch']):
+                raise ValueError('Persistent volumes require a personal release transition')
+            volume = native_volume.binding(root, config, volume_id, account, project, body.get('volume_stage'))
+            expected['poteto.sandbox.volume'] = volume_id
         wake = sandbox_wake.options(release, body)
         if wake and ((not personal and config.get("sandbox_sleep_projects", {}).get(project) != account)
                      or not sandbox_wake.HEALTHCHECK.is_file()):
@@ -310,11 +331,15 @@ def operation(root, config, release, body, build_status):
             receipt |= {'memory_mb': memory, 'cpus': cpu, 'personal_preview': personal, 'outbound_network': outbound}
             if database:
                 receipt['database_id'] = database['id']
+            if volume:
+                receipt.update(volume_id=volume_id, volume_stage=volume.owner['stage'])
             if wake:
                 receipt["wake"] = wake
             save(path, receipt)
         if receipt.get('database_id') != (database['id'] if database else None):
             raise ValueError('Sandbox database binding does not match its receipt')
+        if (receipt.get('volume_id'), receipt.get('volume_stage')) != (volume_id, volume.owner['stage'] if volume else None):
+            raise ValueError('Sandbox volume binding does not match its receipt')
         if receipt.get('outbound_network', 'none') != outbound:
             raise ValueError('Sandbox network policy does not match its receipt')
         if receipt.get("wake") != wake:
@@ -361,13 +386,27 @@ def operation(root, config, release, body, build_status):
             if wake and any(k.startswith(("sablier.", "sablierapp.dev/", "com.docker.compose."))
                             for k in metadata["Config"].get("Labels", {}) or {}):
                 raise ValueError("Sleeping sandbox images cannot supply lifecycle labels")
-            create(name, metadata["Id"], port, receipt["host_port"], memory, cpu, env, expected, wake=wake, dns=dns, database=database)
+        if volume:
+            holder = native_volume.attached(root, volume)
+            switch = body['volume_switch']
+            if receipt.get('volume_switch') != switch:
+                receipt.update(volume_switch=switch, volume_previous=holder[0] if holder and holder[0] != release else None)
+                save(path, receipt)
+            if holder and holder[0] != release:
+                if receipt['volume_previous'] != holder[0]:
+                    raise ValueError('Another release already owns this volume')
+                native_volume.park(root, config, holder)
+        if container is None:
+            options = {'wake':wake, 'dns':dns, 'database':database}
+            if volume:
+                options['volume'] = volume
+            create(name, metadata["Id"], port, receipt["host_port"], memory, cpu, env, expected, **options)
             container = inspect("container", name)
         owned(container["Config"]["Labels"], expected)
         if not container["State"]["Running"]:
             docker("start", name, timeout=45)
         try:
-            observe(inspect("container", name), body | {"host_port": receipt["host_port"], "dns": dns, "database": database, "network_name": name})
+            observe(inspect("container", name), body | {"host_port": receipt["host_port"], "dns": dns, "database": database, "network_name": name, "volume": volume})
         except Exception:
             docker("stop", "-t", "2", name)
             raise

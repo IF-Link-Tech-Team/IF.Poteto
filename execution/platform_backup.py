@@ -12,7 +12,7 @@ import sys
 import tarfile
 import time
 from execution.host import admit_space, checked_id, unit_state, write_json, wait_ready
-from execution import native_snapshot
+from execution import native_snapshot, native_volume
 
 ROOT=Path('/srv/ovh-paas-platform')
 CONTROL=Path('/srv/ovh-paas')
@@ -61,6 +61,17 @@ def native_config():
     return json.loads(path.read_text()) if path.exists() else {}
 
 
+def volume_inventory():
+    items = []
+    for volume in native_volume.records(EXECUTION):
+        if volume.definition_record()['phase'] != 'ready' or (volume.directory/'snapshot.json').exists():
+            raise ValueError('Finish pending volume operations before a platform snapshot')
+        volume.validate_image(volume.record())
+        holder = native_volume.attached(EXECUTION, volume)
+        items.append(volume.owner | {'writer': holder[0] if holder else None})
+    return sorted(items, key=lambda item: item['resource_id'])
+
+
 def prepare(operation,request):
     recipient(request['recipient'])
     # Check age's checksum/parser before entering any downtime.
@@ -81,6 +92,7 @@ def prepare(operation,request):
         raise ValueError('A VM/service is transitioning; wait for its actual operation to finish')
     value=request|{'format':'ovh-paas-platform/3' if databases else 'ovh-paas-platform/2',
         'id':operation,'created':time.time(),'vms':vms,'native_databases':databases,'native_applications':applications,
+        'native_volumes':volume_inventory(),
         'resume_units':[unit for unit,state in states.items() if state=='active']}
     write_json(path/'request.json',value)
     write_json(path/'status.json',{'id':operation,'state':'prepared','created':value['created']})
@@ -144,6 +156,8 @@ def metadata(stage,request):
         manifest['native_database_format']=native_snapshot.FORMAT
         manifest['native_databases']=request['native_databases']
         manifest['native_database_recovery']='Run execution.platform_restore restore-native before starting execution admission and recreating applications.'
+    if request.get('native_volumes'):
+        manifest['native_volumes']=request['native_volumes']
     write_json(stage/'manifest.json',manifest)
 
 
@@ -193,6 +207,7 @@ def snapshot(operation):
         used+=sum(p.stat().st_blocks*512 for p in [EXECUTION/'template.qcow2',EXECUTION/'base.img'])
         used+=sum(p.stat().st_blocks*512 for p in (EXECUTION/'builds').rglob('image.tar'))
         used+=len(request.get('native_databases',[]))*(2*1024**3+16*1024**2)
+        used+=sum(item['bytes'] for item in request.get('native_volumes',[]))
         admit_space(incoming=used*2)
         stage.mkdir(mode=0o700)
         phase(path,'stopping')
@@ -211,6 +226,9 @@ def snapshot(operation):
                 run('systemctl','stop','paas-sandbox-wake.service',timeout=120)
             request['native_databases']=databases
             request['native_applications']=applications
+            volumes = volume_inventory()
+            if volumes != request.get('native_volumes',[]):
+                raise ValueError('Native volume inventory changed after backup preparation')
             write_json(path/'request.json',request)
             native_snapshot.set_applications(request['native_applications'])
             for item in request['vms']:
@@ -227,6 +245,18 @@ def snapshot(operation):
                 write_json(folder/'image.json',info)
                 copy_file(Path(item['seed']),folder/'seed.iso')
             metadata(stage,request)
+            for item in volumes:
+                volume = native_volume.VolumeStorage(EXECUTION,item['resource_id'],item['account_id'],
+                                                     item['project_id'],item['stage'])
+                holder = native_volume.attached(EXECUTION,volume)
+                if holder and holder[3]['State']['Running']:
+                    raise ValueError('Volume writer is still running; offline snapshot refused')
+                if volume.mounted(volume.record()):
+                    run('sync','-f',str(volume.mountpoint),timeout=60)
+                folder = stage/'executor/state/native-volumes'/item['resource_id']
+                for source in (volume.definition, volume.metadata, volume.image, volume.directory/'restore.json'):
+                    if source.is_file() and not source.is_symlink():
+                        copy_file(source,folder/source.name)
             if databases:
                 native_snapshot.capture(EXECUTION,native_config(),databases,operation,stage/'executor/native-databases')
         finally:

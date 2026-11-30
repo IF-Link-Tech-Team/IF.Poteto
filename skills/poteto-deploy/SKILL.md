@@ -59,7 +59,7 @@ poteto deploy "$APP_DIR" --prebuilt --project "$PROJECT_ID" --preview --url-only
 
 **动态应用分步构建时：** `poteto build "$APP_DIR"` 可构建 Node 或 Dockerfile 项目；已有可信镜像时用 `poteto build "$APP_DIR" --from-image "$IMAGE"`，不会重建。对同一个应用目录，在 `plan` 和 `deploy` 上都传 `--prebuilt-image "$APP_DIR/.poteto/image.tar.gz"`，预检加 `--remote --project "$PROJECT_ID"`，并继续用 `--preview`。镜像上限为压缩 128 MiB、展开 512 MiB；Next.js 等框架优先用多阶段 Dockerfile 和 standalone 产物。不要把凭据、运行时密钥或数据库内容打进镜像。先以 `poteto doctor` / 远端预检确认项目能力；新版新注册个人项目可默认接收镜像，旧托管项目仍按原开通策略。未开通时说明缺项，不反复提交。
 
-远端预检的 `runtime_driver: "gvisor"` 表示运行阶段使用隔离容器、不使用租户 VM；构建后端独立选择，预构建镜像无需执行 CI。新个人项目默认可用，运行内存至少 256 MiB；支持原生数据库的平台还可绑定预览 PostgreSQL 并执行迁移，持久卷仍需托管项目。旧项目仍需平台开通。新个人项目默认休眠，旧项目需开通 `sandbox_sleep_projects`；`sleep: true` 会由 Sablier 在空闲后停止、访问时等待健康检查再唤醒。沿用应用的实际需求，不为选用此通道删除数据绑定。配额满或隔离启动失败时处理错误，不退回无隔离运行。
+远端预检的 `runtime_driver: "gvisor"` 表示运行阶段使用隔离容器、不使用租户 VM；构建后端独立选择，预构建镜像无需执行 CI。新个人项目默认可用，运行内存至少 256 MiB；支持原生数据库的平台还可绑定预览 PostgreSQL 并执行迁移，个人持久卷仅对开通的项目可用。旧项目仍需平台开通。新个人项目默认休眠，旧项目需开通 `sandbox_sleep_projects`；`sleep: true` 会由 Sablier 在空闲后停止、访问时等待健康检查再唤醒。沿用应用的实际需求，不为选用此通道删除数据绑定。配额满或隔离启动失败时处理错误，不退回无隔离运行。
 
 - Node 源码构建需要 npm 锁文件。动态应用须监听 `0.0.0.0` 上平台提供的 `PORT`；非 npm 构建可以使用 Dockerfile。预览数据库或卷由项目所有者预先创建和授权，沿用已有绑定。
 - CLI 会自动分片上传，并在当前应用的 `.poteto/` 保存不含凭据的待上传成品。若上传中断，在同一目录执行 `poteto deploy . --project "$PROJECT_ID" --resume <发布 ID>`，沿用输出中的 ID；不要重新构建、添加 `--local-build`、更换目标或创建另一个发布。收到服务端已入队确认后，本地待上传副本会自动删除。对 EdgeOne 522/524 和短暂断线查询已确认偏移后有限重试；证书验证或权限错误不会重试。
@@ -96,7 +96,7 @@ Next.js / Vite 项目可在预检和部署时同时加 `--preset nextjs` / `--pr
 
 `poteto retention status --project "$PROJECT_ID" --json` 可检查自动保留策略和最近任务。默认关闭；`retention set --older-than-days 7 --keep 3` 也只是预检。只有用户明确授权持续清理该项目的过期预览时，才可用项目管理凭据加 `--yes` 保存；一次性删除几个 ID 的授权不能用来启用自动策略。策略保留至少一个就绪预览，沿用生产、回滚历史、数据绑定保护。删除不可恢复；失败任务应检查后按原 ID 手动重试。`retention disable` 阻止尚未开始的清理，已开始的删除会安全完成。
 
-新个人项目若显示 `preview_mode: "isolated"`，可直接接收静态成品、预构建镜像；平台启用 `platform_builds` 时也接受 Node、Dockerfile 和静态源码，由隔离 CI 构建，不使用发布宿主机 Docker 或租户 VM。镜像默认 256 MiB、0.1 vCPU、自动休眠；以远端预检的 `configuration` 为准，保留用户显式配置。数据库能力以 `capabilities.preview_database` 和远端预检为准；不支持持久卷，不要为进入通道删除真实需求。出站网络默认关闭；外部 API 需求按下节检查，PostgreSQL 需求按下节处理，持久卷沿用已支持的托管项目。
+新个人项目若显示 `preview_mode: "isolated"`，可直接接收静态成品、预构建镜像；平台启用 `platform_builds` 时也接受 Node、Dockerfile 和静态源码，由隔离 CI 构建，不使用发布宿主机 Docker 或租户 VM。镜像默认 256 MiB、0.1 vCPU、自动休眠；以远端预检的 `configuration` 为准，保留用户显式配置。数据库能力以 `capabilities.preview_database` 和远端预检为准；持久卷看 `capabilities.persistent_volume`。出站网络默认关闭；需要外部 API、数据库或文件卷时按下方对应流程处理，不要为通过预检移除真实绑定。
 
 
 ## 外部 API 和预览环境变量
@@ -116,6 +116,12 @@ Next.js / Vite 项目可在预检和部署时同时加 `--preset nextjs` / `--pr
 
 删除单条预览不会删除数据库。数据库删除需要先移除所有绑定发布，再明确执行 `database delete ID --destroy-data`；必须取得用户对具体数据的删除授权。
 
+## 持久文件卷
+
+只有 `poteto doctor` 显示 `capabilities.persistent_volume.enabled`，且用户授权管理预览数据时，才为个人项目执行 `poteto volume create --stage preview`。已有卷直接沿用，不要重复创建。用 `volume list` 确认就绪并将 ID 写到 `poteto.json` 的 `volume_id`。每个项目每个环境一块 1 GiB 卷，固定挂到 `/data`（`PAAS_DATA_DIR`）；让应用把上传文件保存在这里，而不是根文件系统、镜像或 `/tmp`。构建任务拿不到卷。正式环境需要独立授权的生产存储凭据和另一块 `--stage production` 卷。
+
+部署使用同一块卷的新版本时，旧版本先停止并卸载，再启动新版本，可能短暂中断；旧预览不再提供该卷的服务。唤醒、重启、删除发布不删文件，回滚只换代码，不回滚文件。删除数据须单独授权，先移除所有绑定版本，再用 `volume delete ID --destroy-data`。
+
 ## 加密备份与迁移
 
 只有用户要求备份或迁移时，才执行这条路径。预览导出需要该项目的预览环境权限，有数据库时还需数据权限：
@@ -125,6 +131,8 @@ poteto export create "$PROJECT_ID" --deployment "$PREVIEW_ID" --recipient "$AGE_
 poteto export download "$EXPORT_ID" --output /secure/preview.zip.age
 poteto import create "$EMPTY_PROJECT_ID" /secure/preview.zip.age --identity /secure/age-key.txt --preview
 ```
+
+有卷时先访问应用唤醒休眠的写入版本，再给 `export create` 加 `--quiesce`；导出会短暂暂停写入。目标也必须已开通卷，恢复使用全新的卷 ID。用实际文件内容验证恢复。
 
 分片传输遇到短暂断线会先核对服务端已提交偏移再有限重试；仍失败时按错误中的 ID 执行 `import resume`，沿用同一加密包和身份文件，不重新创建导入。
 

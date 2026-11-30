@@ -27,7 +27,16 @@ def recover(store, operation, deployments, *, apply=False):
             row for row in selected.values() if row['state'] == 'ready' or db.execute(
                 "SELECT 1 FROM audit WHERE action='sandbox.restore' AND object_id=?", (operation+':'+row['id'],)).fetchone()]
         result = []
+        volumes = set()
         for row in rows:
+            volume = json.loads(row['config']).get('volume_id')
+            if volume and deployments is None:
+                result.append({'id':row['id'], 'state':'select-volume-writer'})
+                continue
+            if volume and volume in volumes:
+                raise ValueError('Select only the recorded writer for each persistent volume')
+            if volume:
+                volumes.add(volume)
             receipt = operation + ':' + row['id']
             done = db.execute("SELECT 1 FROM audit WHERE action='sandbox.restore' AND object_id=?", (receipt,)).fetchone()
             if done:

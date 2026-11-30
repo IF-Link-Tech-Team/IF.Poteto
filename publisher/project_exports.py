@@ -16,7 +16,9 @@ from publisher.data_store import DataStore
 from publisher.models import Input
 from publisher.project_bundle import BUNDLE_LIMIT,FORMAT,ID,open_zip
 from publisher.static_artifacts import BUILT_LIMIT, built_archive
-from publisher.store import ARTIFACT_DRIVER, SANDBOX_DRIVER, NATIVE_DATABASE_DRIVER, PREVIEW_SCOPE, PREVIEW_ENV_SCOPE, PREVIEW_DATA_SCOPE, Problem, ident
+from publisher.store import ARTIFACT_DRIVER, SANDBOX_DRIVER, NATIVE_DATABASE_DRIVER, NATIVE_VOLUME_DRIVER, PREVIEW_SCOPE, PREVIEW_ENV_SCOPE, PREVIEW_DATA_SCOPE, Problem, ident
+
+NATIVE_DATA = {NATIVE_DATABASE_DRIVER, NATIVE_VOLUME_DRIVER}
 
 AGE=Path('/opt/paas-publisher/age')
 LIMIT=BUNDLE_LIMIT
@@ -28,8 +30,10 @@ MANAGED={'DATABASE_URL','PORT','PAAS_DATA_DIR','PAAS_DEPLOYMENT_URL','PAAS_PROJE
 def native_data(store, client, resources, output, request, check):
     limit = 2*1024**3
     def snapshot(resource, target):
-        client.stream_export('POST', '/v1/databases/'+resource['id']+'/snapshot', target,
-                             limit+16*1024**2, check, body=request)
+        is_volume = resource.get('runtime_driver') == NATIVE_VOLUME_DRIVER
+        source = '/v1/' + ('volumes' if is_volume else 'databases') + '/' + resource['id'] + '/snapshot'
+        body = request | {'stage': resource['stage']} if is_volume else request
+        client.stream_export('POST', source, target, limit+16*1024**2, check, body=body)
     if len(resources) == 1:
         snapshot(resources[0], output)
         return
@@ -40,13 +44,17 @@ def native_data(store, client, resources, output, request, check):
                 check()
                 with path.open('wb') as target:
                     snapshot(resource, target)
-                with open_zip(path, limit=limit+16*1024**2, max_entries=1) as (archive, entries):
+                is_volume = resource.get('runtime_driver') == NATIVE_VOLUME_DRIVER
+                with open_zip(path, limit=limit+16*1024**2, max_entries=20001 if is_volume else 1) as (archive, entries):
+                    prefix = 'volumes/'+resource['id']+'/'
                     name = 'databases/'+resource['id']+'.dump'
-                    if set(entries) != {name} or entries[name].file_size > limit:
-                        raise BackendError('Native snapshot does not match its database resource')
-                    with archive.open(name) as source, combined.open(name, 'w', force_zip64=True) as target:
-                        while chunk := source.read(1024**2):
-                            check(); target.write(chunk)
+                    valid = prefix in entries and all(key.startswith(prefix) for key in entries) if is_volume else set(entries) == {name}
+                    if not valid:
+                        raise BackendError('Native snapshot does not match its data resource')
+                    for name, entry in entries.items():
+                        with archive.open(entry) as source, combined.open(entry, 'w', force_zip64=True) as target:
+                            while chunk := source.read(1024**2):
+                                check(); target.write(chunk)
                 path.unlink()
 
 
@@ -91,13 +99,13 @@ def create(store,actor,project_id,body):
             if not release:raise Problem(409,'Publish a ready production release before exporting this project')
         resources=db.execute('SELECT kind,state,runtime_driver FROM data_resources WHERE project_id=?'+
                              (" AND stage='preview'" if preview else ''),(project_id,)).fetchall()
-        native=bool(resources) and all(row['runtime_driver']==NATIVE_DATABASE_DRIVER for row in resources)
+        native=bool(resources) and all(row['runtime_driver'] in NATIVE_DATA for row in resources)
         if preview and resources and not native:
-            raise Problem(422,'Preview data exports require native databases; production data cannot be paused by a preview export')
+            raise Problem(422,'Preview data exports require native resources; production data cannot be paused by a preview export')
         scopes=({PREVIEW_SCOPE,PREVIEW_ENV_SCOPE} if preview else {'deployments:write','env:write'})
         scopes.update({PREVIEW_DATA_SCOPE} if preview and resources else (DataStore.scope(r['kind']) for r in resources))
         for scope in scopes:store.permit(actor,scope,project_id)
-        if resources and not native and not body.quiesce:
+        if resources and (not native or any(r['kind'] == 'volume' for r in resources)) and not body.quiesce:
             raise Problem(409,'Set quiesce=true to allow the project apps to pause during the data snapshot (up to six minutes)')
         if any(r['state']!='ready' for r in resources):raise Problem(409,'Finish or remove incomplete data resources before export')
         if db.execute("SELECT 1 FROM jobs WHERE project_id=? AND state IN ('queued','running')",(project_id,)).fetchone():
@@ -254,7 +262,7 @@ def execute(worker,job,release):
                                 else:legacy_image(image,out,worker.check)
                         if resources:
                             with bundle.open('data.zip','w',force_zip64=True) as out:
-                                if all(row['runtime_driver']==NATIVE_DATABASE_DRIVER for row in resources):
+                                if all(row['runtime_driver'] in NATIVE_DATA for row in resources):
                                     native_data(store,client,resources,out,
                                         {'operation':operation,'project_id':project_id,'account_id':account},worker.check)
                                 else:

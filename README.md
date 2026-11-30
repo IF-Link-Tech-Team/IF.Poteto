@@ -187,7 +187,7 @@ poteto redeploy https://preview-DEPLOYMENT_ID.page.iflink.tech --url-only
 
 `env set` updates one variable without replacing the others. Use a value file outside the upload directory, `--stdin`, or the hidden interactive prompt; values are never accepted as command arguments or returned by the API. New `env` subcommands default to preview. The existing `poteto env --file variables.json` still replaces the full production environment unless `--target preview` is specified. Variable management requires `env:write`; an agent's preview-only token cannot edit variables.
 
-Changes apply to the runtime of new deployments. `redeploy` uses the original uploaded artifact and current runtime environment, preserving build configuration and resource bindings. Source deployments rebuild on the server; locally built image deployments reuse their uploaded image. Changed local code needs a new `deploy --remote-build` or `deploy --local-build`. It creates a new deployment, leaving the original untouched. It defaults to preview; production requires `--prod` and production permission. A database or volume binding must belong to the selected stage. A configured migration command runs again, so it must be repeatable and backward-compatible.
+Changes apply to the runtime of new deployments. `redeploy` uses the original uploaded artifact and current runtime environment, preserving build configuration and resource bindings. Source deployments rebuild on the server; locally built image deployments reuse their uploaded image. Changed local code needs a new `deploy --remote-build` or `deploy --local-build`. It creates a new deployment, leaving the original artifact intact. Deployments sharing a personal volume use the single-writer handoff described below. It defaults to preview; production requires `--prod` and production permission. A database or volume binding must belong to the selected stage. A configured migration command runs again, so it must be repeatable and backward-compatible.
 
 The CLI prints a request ID to stderr. If a request is interrupted, repeat with `--request-id THE_SAME_ID` to resume the same candidate rather than creating another. `--no-wait` returns the queued candidate; `inspect` and `logs` can observe it later. `retry` remains the command for resuming a failed candidate in place.
 
@@ -323,7 +323,7 @@ In the IF.Link login configuration pointed to by `PAAS_OIDC_CONFIG_FILE`, set `"
 
 On a provisioned executor, set `personal_previews: true` in both the publisher runtime configuration and the executor configuration. **New** IF.Link enrollments then receive an `isolated` personal project. Existing projects and releases retain their original mode. `poteto doctor` exposes the selected project's capabilities, and remote preflight returns the effective configuration.
 
-Personal projects accept locally built static output and prebuilt `linux/amd64` preview images. With `platform_builds` enabled, they also accept Node, Dockerfile and static source for compilation in platform CI. The native database provider below supports PostgreSQL and migrations. Persistent volumes remain limited to managed projects; personal production and production imports require the explicit opt-in below. Source builds never silently fall back to a tenant VM. Images default to 256 MiB, 0.1 vCPU and idle sleep; explicitly supplied resources and sleep settings are preserved. Outbound access is off unless both the token and deployment opt into web egress. Existing managed projects retain their production path.
+Personal projects accept locally built static output and prebuilt `linux/amd64` preview images. With `platform_builds` enabled, they also accept Node, Dockerfile and static source for compilation in platform CI. The native database provider below supports PostgreSQL and migrations. Native persistent volumes are a separate project opt-in. Personal production and production imports also require the explicit opt-in below. Source builds never silently fall back to a tenant VM. Images default to 256 MiB, 0.1 vCPU and idle sleep; explicitly supplied resources and sleep settings are preserved. Outbound access is off unless both the token and deployment opt into web egress. Existing managed projects retain their production path.
 
 The shared pool has 64 private ingress slots. Its default remains 2 GiB / 1.5 vCPU. To change it, set the same `sandbox_memory_limit_mib` and `sandbox_cpu_limit` in publisher and executor configurations, and apply matching `MemoryMax`, `MemorySwapMax=0` and `CPUQuota` values to `paas-sandbox.slice`. The executor checks effective cgroup limits and stored reservations before admitting a personal preview. Keep headroom for the controller, existing tenant VMs and the host; do not size this pool from currently free RAM alone. The controller's persistent loopback filter and executor egress policy must allow `23000–23063` and the wake proxy at `23100`.
 
@@ -367,6 +367,23 @@ Each database reserves 256 MiB, 0.25 vCPU and a 2 GiB disk. Applications can sle
 
 For operators: deploy the native database modules and `paas-native-databases.service`, and set `native_databases: true` in both publisher and executor configuration. Set executor `native_database_image` to a cached, trusted Linux/amd64 PostgreSQL 16 image ID. Enable the recovery service so owned databases restart before the wake proxy after a host reboot. Database reservations share the sandbox pool; do not increase capacity merely to bypass admission. Existing VM-backed databases keep their driver and data.
 
+### Keep uploaded files on a personal project
+
+If `poteto doctor` shows `capabilities.persistent_volume.enabled: true`, a personal dynamic application can mount one 1 GiB volume per project and stage, within the existing account volume quota. With a preview-data credential (`poteto login --manage-data`), run:
+
+```sh
+poteto volume create --stage preview
+poteto volume list
+```
+
+After it is ready, set `"volume_id": "VOLUME_ID"` in `poteto.json`. The application stores files in `$PAAS_DATA_DIR` (always `/data`), writable by UID 10001. The root filesystem stays read-only; `/tmp` is disposable. For production, use a separate project-management credential and `--stage production` to create a different volume. Build jobs never mount either volume.
+
+Sleep, restart and release deletion preserve files. A release sharing a volume stops and detaches the prior writer before it starts, so a deployment may briefly interrupt traffic. Prior previews sharing that volume no longer serve traffic; a production rollback reattaches the volume to the chosen code version without rolling back files. To destroy a volume, first remove its retained release bindings, then explicitly run `poteto volume delete VOLUME_ID --destroy-data`.
+
+Use `export create` with `--quiesce` to include the files in an encrypted project bundle. Visit a sleeping release first: the export briefly pauses an active writer. Restore to a new, empty, volume-enabled project. The volume snapshot is crash-consistent. It captures regular files and directories, not symbolic links, special files or an application-level transaction spanning a database and volume. Disk space for filesystem metadata counts against the 1 GiB allocation.
+
+For self-hosted installations, list the same personal project IDs under `native_volume_projects` in the publisher and executor and enable `infra/execution/paas-native-volumes.service` on the execution host. The service mounts existing filesystems before the Docker daemon starts. The executor reserves the full filesystem image on its disk when provisioning, independently of artifact-storage and CI capacity.
+
 ### Move a preview and its database with an encrypted bundle
 
 ```sh
@@ -391,6 +408,8 @@ python -m publisher.sandbox_restore --operation RESTORE_OPERATION_ID --all --app
 Use the same 24-character operation ID as the maintenance barrier, or select owned test releases with repeated `--deployment ID` instead of `--all`. Resume the workers and leave that barrier to process the existing deployment IDs through their normal readiness checks. Repeating the operation does not create duplicate reconstruction jobs. Review the returned job IDs and wait for readiness before restoring public traffic. These commands belong on the restored controller, never on an outbound-blocked audit clone connected to the live executor.
 
 Snapshots containing native databases use `ovh-paas-platform/3` with logical PostgreSQL dumps. On the restored host, with executor admission stopped and its trusted PostgreSQL image available, run `python -m execution.platform_restore restore-native RESTORE_OPERATION_ID` before reconstructing applications. It preserves the restored controller's resource IDs and credentials and refuses to overwrite an existing database. Reconstruction skips migrations whose schema is already in the snapshot. Older snapshots without native databases retain their existing restore path.
+
+For snapshots with `native_volumes`, restore the executor state onto the new host and start `paas-native-volumes.service` before reconstructing any writer. For each non-null `writer` in the backup manifest, select that exact deployment ID with `--deployment ID`. The `--all` mode skips volume-bound releases to avoid starting old versions against the same files.
 
 ## Trusted native builds on Linux
 
