@@ -77,7 +77,7 @@ def create(store,actor,project_id,body):
         personal = project['preview_mode'] == 'isolated'
         if personal and body.target=='production' and not store.settings.personal_production:
             raise Problem(422, 'Personal production restore is not enabled')
-        if personal and 'volume' in body.kinds and project_id not in store.settings.native_volume_projects:
+        if personal and 'volume' in body.kinds and not store.settings.volume_allowed(project_id):
             raise Problem(422, 'Persistent volumes are not enabled for the destination project')
         if body.target=='preview' and not personal:
             raise Problem(422,'Preview restore requires a personal project')

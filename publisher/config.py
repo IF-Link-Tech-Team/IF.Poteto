@@ -35,7 +35,7 @@ class Settings:
     platform_builds: bool = False
     platform_cpu_limit: float = 6
     legacy_vm_accounting: bool = False
-    native_volume_projects: tuple[str, ...] = ()
+    native_volume_projects: bool | tuple[str, ...] = ()
 
     def __post_init__(self):
         if not valid_domain(self.domain):
@@ -45,18 +45,17 @@ class Settings:
                 self.domain.endswith('.'+self.new_app_domain)):
             raise ValueError('PAAS_NEW_APP_DOMAIN must be a separate DNS domain from the legacy/business domain')
 
-        if type(self.static_artifacts) is not bool and not (
-            isinstance(self.static_artifacts, (tuple, list)) and
-            all(isinstance(project, str) and re.fullmatch(r'[a-f0-9]{24}', project)
-                for project in self.static_artifacts)
-        ):
-            raise ValueError('static_artifacts must be a boolean or a list of project IDs')
-        for name in ('sandbox_projects', 'sandbox_sleep_projects', 'prebuilt_image_projects', 'native_volume_projects'):
+        for name in ('static_artifacts', 'native_volume_projects', 'sandbox_projects',
+                     'sandbox_sleep_projects', 'prebuilt_image_projects'):
             projects = getattr(self, name)
+            accepts_bool = name in {'static_artifacts', 'native_volume_projects'}
+            if accepts_bool and type(projects) is bool:
+                continue
             if not isinstance(projects, (tuple, list)) or not all(
                 isinstance(project, str) and re.fullmatch(r'[a-f0-9]{24}', project) for project in projects
             ):
-                raise ValueError(f'{name} must be a list of project IDs')
+                expected = 'a boolean or a list of project IDs' if accepts_bool else 'a list of project IDs'
+                raise ValueError(f'{name} must be {expected}')
 
         if type(self.platform_builds) is not bool:
             raise ValueError('platform_builds must be a boolean')
@@ -101,6 +100,10 @@ class Settings:
         source = config['runtime'] in {'node', 'dockerfile'} or (config['runtime'] == 'static' and config.get('build_command'))
         return bool(self.platform_builds and source and (personal or config.get('build_mode') == 'platform'))
 
+    def volume_allowed(self, project):
+        selected = self.native_volume_projects
+        return selected is True or (selected is not False and project in selected)
+
     def sandbox_enabled(self, project, config, *, personal=False, restored=False):
         selected = personal and self.personal_previews
         target = config['target'] == 'preview' or (selected and self.personal_production and config['target'] == 'production')
@@ -108,7 +111,7 @@ class Settings:
                 and config['runtime'] in {'node', 'dockerfile', 'image'} and config['memory_mb'] >= 256
                 and (not selected or config['runtime'] == 'image' or restored or self.platform_build_enabled(config, personal=personal))
                 and (not config.get('sleep') or selected or project in self.sandbox_sleep_projects)
-                and (not config.get('volume_id') or (selected and project in self.native_volume_projects))
+                and (not config.get('volume_id') or (selected and self.volume_allowed(project)))
                 and (not config.get('database_id') or (selected and self.native_databases))
                 and (not config.get('migration_command') or (selected and self.native_databases and bool(config.get('database_id')))))
 

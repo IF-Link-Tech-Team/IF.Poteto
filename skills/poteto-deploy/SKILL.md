@@ -1,6 +1,6 @@
 ---
 name: poteto-deploy
-description: 用 Poteto CLI 把现有应用目录预检并发布到 Poteto 的 HTTPS 预览或用户明确授权的正式版本。适用于用户指定 Poteto 的静态站、Node 应用、Dockerfile 项目，以及已绑定预览数据库或卷的动态应用。
+description: 用 Poteto CLI 把现有应用目录预检并发布到 Poteto 的 HTTPS 预览或用户明确授权的正式版本。适用于用户指定 Poteto 的静态站、Node 应用、Dockerfile 项目，以及需要数据库或持久文件卷的动态应用。
 ---
 
 # 用 Poteto 发布应用
@@ -59,7 +59,7 @@ poteto deploy "$APP_DIR" --prebuilt --project "$PROJECT_ID" --preview --url-only
 
 **动态应用分步构建时：** `poteto build "$APP_DIR"` 可构建 Node 或 Dockerfile 项目；已有可信镜像时用 `poteto build "$APP_DIR" --from-image "$IMAGE"`，不会重建。对同一个应用目录，在 `plan` 和 `deploy` 上都传 `--prebuilt-image "$APP_DIR/.poteto/image.tar.gz"`，预检加 `--remote --project "$PROJECT_ID"`，并继续用 `--preview`。镜像上限为压缩 128 MiB、展开 512 MiB；Next.js 等框架优先用多阶段 Dockerfile 和 standalone 产物。不要把凭据、运行时密钥或数据库内容打进镜像。先以 `poteto doctor` / 远端预检确认项目能力；新版新注册个人项目可默认接收镜像，旧托管项目仍按原开通策略。未开通时说明缺项，不反复提交。
 
-远端预检的 `runtime_driver: "gvisor"` 表示运行阶段使用隔离容器、不使用租户 VM；构建后端独立选择，预构建镜像无需执行 CI。新个人项目默认可用，运行内存至少 256 MiB；支持原生数据库的平台还可绑定预览 PostgreSQL 并执行迁移，个人持久卷仅对开通的项目可用。旧项目仍需平台开通。新个人项目默认休眠，旧项目需开通 `sandbox_sleep_projects`；`sleep: true` 会由 Sablier 在空闲后停止、访问时等待健康检查再唤醒。沿用应用的实际需求，不为选用此通道删除数据绑定。配额满或隔离启动失败时处理错误，不退回无隔离运行。
+远端预检的 `runtime_driver: "gvisor"` 表示运行阶段使用隔离容器、不使用租户 VM；构建后端独立选择，预构建镜像无需执行 CI。新个人项目默认可用，运行内存至少 256 MiB；支持原生数据库的平台还可绑定预览 PostgreSQL 并执行迁移；IF.Link 托管平台的个人项目也可按需创建持久卷。旧托管项目仍沿用原有运行通道和开通规则。新个人项目默认休眠，旧托管项目需开通 `sandbox_sleep_projects`；`sleep: true` 会由 Sablier 在空闲后停止、访问时等待健康检查再唤醒。沿用应用的实际需求，不为选用此通道删除数据绑定。配额满或隔离启动失败时处理错误，不退回无隔离运行。
 
 - Node 源码构建需要 npm 锁文件。动态应用须监听 `0.0.0.0` 上平台提供的 `PORT`；非 npm 构建可以使用 Dockerfile。预览数据库或卷由项目所有者预先创建和授权，沿用已有绑定。
 - CLI 会自动分片上传，并在当前应用的 `.poteto/` 保存不含凭据的待上传成品。若上传中断，在同一目录执行 `poteto deploy . --project "$PROJECT_ID" --resume <发布 ID>`，沿用输出中的 ID；不要重新构建、添加 `--local-build`、更换目标或创建另一个发布。收到服务端已入队确认后，本地待上传副本会自动删除。对 EdgeOne 522/524 和短暂断线查询已确认偏移后有限重试；证书验证或权限错误不会重试。
@@ -118,13 +118,22 @@ Next.js / Vite 项目可在预检和部署时同时加 `--preset nextjs` / `--pr
 
 ## 持久文件卷
 
-只有 `poteto doctor` 显示 `capabilities.persistent_volume.enabled`，且用户授权管理预览数据时，才为个人项目执行 `poteto volume create --stage preview`。已有卷直接沿用，不要重复创建。用 `volume list` 确认就绪并将 ID 写到 `poteto.json` 的 `volume_id`。每个项目每个环境一块 1 GiB 卷，固定挂到 `/data`（`PAAS_DATA_DIR`）；让应用把上传文件保存在这里，而不是根文件系统、镜像或 `/tmp`。构建任务拿不到卷。正式环境需要独立授权的生产存储凭据和另一块 `--stage production` 卷。
+IF.Link 托管平台的所有个人项目都可以自行创建持久卷，无需申请白名单。照片、附件等需要留存的文件写到 `PAAS_DATA_DIR`（`/data`），不要写进只读根文件系统、镜像或临时的 `/tmp`。每个项目每个环境可有一块 1 GiB 卷，仍受账号和平台容量限制。CI 构建不会挂载卷。
+
+先用 `poteto doctor` 核对项目、`capabilities.persistent_volume.enabled` 和 `authorized`。已有同环境的卷就沿用；没有时，由用户授予预览数据权限（`poteto login --manage-data`），再运行：
+
+```sh
+poteto volume create --stage preview
+poteto volume list
+```
+
+等状态变为 `ready`，把卷 ID 写入 `poteto.json` 的 `volume_id`，再预检并发布。普通发布 token 可以绑定已有卷，不能创建或删除卷。正式环境用具备存储管理权限的生产凭据（`poteto login --production --manage-project`），单独创建 `--stage production` 的卷，不能复用预览卷。
 
 部署使用同一块卷的新版本时，旧版本先停止并卸载，再启动新版本，可能短暂中断；旧预览不再提供该卷的服务。唤醒、重启、删除发布不删文件，回滚只换代码，不回滚文件。删除数据须单独授权，先移除所有绑定版本，再用 `volume delete ID --destroy-data`。
 
 ## 加密备份与迁移
 
-只有用户要求备份或迁移时，才执行这条路径。预览导出需要该项目的预览环境权限，有数据库时还需数据权限：
+只有用户要求备份或迁移时，才执行这条路径。预览导出需要该项目的预览环境权限，包含数据库或卷时还需数据权限：
 
 ```sh
 poteto export create "$PROJECT_ID" --deployment "$PREVIEW_ID" --recipient "$AGE_PUBLIC_KEY"
@@ -132,7 +141,7 @@ poteto export download "$EXPORT_ID" --output /secure/preview.zip.age
 poteto import create "$EMPTY_PROJECT_ID" /secure/preview.zip.age --identity /secure/age-key.txt --preview
 ```
 
-有卷时先访问应用唤醒休眠的写入版本，再给 `export create` 加 `--quiesce`；导出会短暂暂停写入。目标也必须已开通卷，恢复使用全新的卷 ID。用实际文件内容验证恢复。
+有卷时先访问应用唤醒休眠的写入版本，再给 `export create` 加 `--quiesce`；导出会短暂暂停写入。导入到空的个人项目时，平台会创建新卷并重新绑定。用实际文件内容验证恢复。
 
 分片传输遇到短暂断线会先核对服务端已提交偏移再有限重试；仍失败时按错误中的 ID 执行 `import resume`，沿用同一加密包和身份文件，不重新创建导入。
 
@@ -143,7 +152,7 @@ poteto import create "$EMPTY_PROJECT_ID" /secure/preview.zip.age --identity /sec
 
 ## 用户明确要求正式发布时
 
-先用 `poteto doctor` 确认 `capabilities.production.enabled` 与 `authorized`，并核对目标项目。没有权限时请用户选择是否以 `poteto login --production --output /secure/production.json` 单独授权，不自行重新登录或换用管理员 token。生产凭据允许该项目的发布、回滚、清理非当前版本以及配置中显式申请的外网访问；环境、数据库、备份和项目删除另需用户明确选择 `--manage-project`。它不授予账号管理、其他项目或 token 签发权。生产模式不能混用预览专用登录选项；保留原预览 Agent 凭据。
+先用 `poteto doctor` 确认 `capabilities.production.enabled` 与 `authorized`，并核对目标项目。没有权限时请用户选择是否以 `poteto login --production --output /secure/production.json` 单独授权，不自行重新登录或换用管理员 token。生产凭据允许该项目的发布、回滚、清理非当前版本以及配置中显式申请的外网访问；环境、数据库、持久卷、备份和项目删除另需用户明确选择 `--manage-project`。它不授予账号管理、其他项目或 token 签发权。生产模式不能混用预览专用登录选项；保留原预览 Agent 凭据。
 
 沿用前面平台构建、本地构建或预构建成品的选择，只将目标改为 `--prod`。平台构建可运行 `poteto deploy "$APP_DIR" --remote-build --prod --url-only`。Dockerfile 项目无需提前打包：
 
@@ -159,8 +168,8 @@ poteto plan "$APP_DIR" --prebuilt-image "$IMAGE_ARCHIVE" --remote --project "$PR
 poteto deploy "$APP_DIR" --prebuilt-image "$IMAGE_ARCHIVE" --project "$PROJECT_ID" --prod --url-only
 ```
 
-静态成品使用 `--prebuilt`。确认健康检查成功，再验证返回的稳定生产 URL；`deploy --prod --url-only` 返回的是生产地址，不要误交付不可变版本地址。只在用户要求回滚时执行 `poteto rollback "$RELEASE_ID" --project "$PROJECT_ID"`，随后验证同一个生产地址。回滚只切流量，不回滚数据库，不擅自删除保留版本。
+静态成品使用 `--prebuilt`。确认健康检查成功，再验证返回的稳定生产 URL；`deploy --prod --url-only` 返回的是生产地址，不要误交付不可变版本地址。只在用户要求回滚时执行 `poteto rollback "$RELEASE_ID" --project "$PROJECT_ID"`，随后验证同一个生产地址。回滚只换代码和流量，不回滚数据库或卷里的文件，不擅自删除保留版本。
 
-预览数据库不能用于生产配置。用户需要生产数据库时，用已授权管理凭据执行 `database create --stage production`，等待就绪后绑定新的 ID。预览含数据库或两边环境变量不同，就重新发布生产版本，不直接 promote。迁移必须兼容旧版本；破坏性 SQL 需要单独确认。应用可以休眠，但数据库仍保留运行和数据。
+预览数据库和卷不能用于生产配置。用已授权管理凭据为生产创建独立资源，等待就绪后绑定对应的 ID。预览绑定了数据资源或两边环境变量不同，就重新发布生产版本，不直接 promote。迁移必须兼容旧版本；破坏性 SQL 需要单独确认。应用可以休眠，但数据库仍保留运行和数据。
 
-备份正式项目时，`export create PROJECT --recipient AGE_PUBLIC_KEY` 不加 `--deployment`；正式恢复用 `import create EMPTY_PROJECT BUNDLE --identity KEY`，不加 `--preview`。需要已授权的项目管理凭据；正式包可能包含两种环境的变量与数据库，应按敏感数据保护。恢复到空项目并验证数据后才交付地址，不覆盖已有生产项目。
+备份正式项目时，`export create PROJECT --recipient AGE_PUBLIC_KEY` 不加 `--deployment`；正式恢复用 `import create EMPTY_PROJECT BUNDLE --identity KEY`，不加 `--preview`。需要已授权的项目管理凭据；含卷时加 `--quiesce`。正式包可能包含两种环境的变量、数据库和文件，应按敏感数据保护。恢复到空项目并验证数据后才交付地址，不覆盖已有生产项目。

@@ -32,8 +32,10 @@ class VolumeTests(unittest.TestCase):
             self.account = db.execute('SELECT account_id FROM projects WHERE id=?',(self.project,)).fetchone()[0]
         self.base = '/v1/projects/'+self.project
 
-    def client(self, scopes, *, enable=True):
-        settings = replace(self.settings, native_volume_projects=(self.project,) if enable else ())
+    def client(self, scopes, *, selection=None):
+        if selection is None:
+            selection = (self.project,)
+        settings = replace(self.settings, native_volume_projects=selection)
         with self.store.connection() as db:
             token = self.store.mint_token(db, {'account_id':self.account,'id':None}, name='native-volume-test',
                 scopes=scopes, project_ids=[self.project], expires=9999999999)['token']
@@ -44,7 +46,7 @@ class VolumeTests(unittest.TestCase):
     def test_volume_permissions_stage_and_retained_release_delete(self):
         preview = self.client([PREVIEW_SCOPE, PREVIEW_DATA_SCOPE])
         deploy = self.client([PREVIEW_SCOPE])
-        disabled = self.client([PREVIEW_SCOPE, PREVIEW_DATA_SCOPE], enable=False)
+        disabled = self.client([PREVIEW_SCOPE, PREVIEW_DATA_SCOPE], selection=False)
         create = self.base+'/volumes'
         self.assertEqual(422, disabled.post(create,json={'stage':'preview'}).status_code)
         self.assertEqual(403, deploy.post(create,json={'stage':'preview'}).status_code)
@@ -69,6 +71,26 @@ class VolumeTests(unittest.TestCase):
             env = db.execute('SELECT environment FROM deployments WHERE id=?',(valid.json()['id'],)).fetchone()[0]
         self.assertEqual('/data', self.store.unseal(env)['PAAS_DATA_DIR'])
         self.assertEqual(409, preview.delete('/v1/data/'+rid+'?destroy_data=true').status_code)
+
+    def test_all_personal_projects_can_create_volumes_without_an_allowlist(self):
+        native_volume.permitted({'native_volume_projects': True}, self.other)
+        for selected in (False, [self.other]):
+            with self.assertRaisesRegex(ValueError, 'not enabled'):
+                native_volume.permitted({'native_volume_projects': selected}, self.project)
+
+        client = self.client([PREVIEW_SCOPE, PREVIEW_DATA_SCOPE], selection=True)
+        caps = client.get(self.base+'/capabilities').json()['persistent_volume']
+        self.assertTrue(caps['enabled'])
+        self.assertTrue(caps['authorized'])
+        self.assertTrue(caps['production_enabled'])
+        response = client.post(self.base+'/volumes',json={'stage':'preview'})
+        self.assertEqual(202, response.status_code, response.text)
+        rid = response.json()['id']
+        with self.store.connection() as db:
+            db.execute("UPDATE data_resources SET state='ready' WHERE id=?", (rid,))
+        response = client.post(self.base+'/deployments',json={'runtime':'image','target':'preview','volume_id':rid})
+        self.assertEqual(201, response.status_code, response.text)
+        self.assertEqual('gvisor', response.json()['runtime_driver'])
 
     def test_container_has_one_fixed_writable_mount_and_read_only_root(self):
         connection = Mock()

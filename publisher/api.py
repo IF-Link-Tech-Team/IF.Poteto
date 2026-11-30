@@ -191,7 +191,7 @@ def create_app(settings=None):
         with store.connection() as db:
             project = store.project(db, user, project_id, 'deployments:read', allow_preview=True)
         personal = project['preview_mode'] == 'isolated'
-        volumes = personal and settings.personal_previews and project_id in settings.native_volume_projects
+        volumes = personal and settings.personal_previews and settings.volume_allowed(project_id)
         image = {'runtime': 'image', 'target': 'preview', 'memory_mb': 256, 'sleep': personal}
         return {'project_id': project_id, 'preview_mode': project['preview_mode'],
                 'enabled': settings.personal_previews if personal else True,

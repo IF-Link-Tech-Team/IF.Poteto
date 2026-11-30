@@ -60,7 +60,7 @@ class VolumeStorage(DatabaseStorage):
 
 def permitted(config, project):
     allowed = config.get('native_volume_projects', [])
-    if not isinstance(allowed, list) or project not in allowed:
+    if allowed is not True and (not isinstance(allowed, list) or project not in allowed):
         raise ValueError('Persistent volumes are not enabled for this project')
 
 

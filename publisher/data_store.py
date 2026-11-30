@@ -48,7 +48,7 @@ class DataStore:
         if native:
             if stage == 'production' and not settings.personal_production:
                 raise Problem(422, 'Personal production data is not enabled')
-            if kind == 'volume' and project not in settings.native_volume_projects:
+            if kind == 'volume' and not settings.volume_allowed(project):
                 raise Problem(422, 'Persistent volumes are not enabled for this personal project')
             if not settings.personal_previews or (kind == 'database' and not settings.native_databases):
                 raise Problem(503, 'Native preview databases are not enabled on this platform' if kind == 'database'

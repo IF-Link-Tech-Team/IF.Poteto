@@ -323,7 +323,7 @@ In the IF.Link login configuration pointed to by `PAAS_OIDC_CONFIG_FILE`, set `"
 
 On a provisioned executor, set `personal_previews: true` in both the publisher runtime configuration and the executor configuration. **New** IF.Link enrollments then receive an `isolated` personal project. Existing projects and releases retain their original mode. `poteto doctor` exposes the selected project's capabilities, and remote preflight returns the effective configuration.
 
-Personal projects accept locally built static output and prebuilt `linux/amd64` preview images. With `platform_builds` enabled, they also accept Node, Dockerfile and static source for compilation in platform CI. The native database provider below supports PostgreSQL and migrations. Native persistent volumes are a separate project opt-in. Personal production and production imports also require the explicit opt-in below. Source builds never silently fall back to a tenant VM. Images default to 256 MiB, 0.1 vCPU and idle sleep; explicitly supplied resources and sleep settings are preserved. Outbound access is off unless both the token and deployment opt into web egress. Existing managed projects retain their production path.
+Personal projects accept locally built static output and prebuilt `linux/amd64` preview images. With `platform_builds` enabled, they also accept Node, Dockerfile and static source for compilation in platform CI. The native database provider below supports PostgreSQL and migrations. Hosted IF.Link personal projects can create native persistent volumes without project approval. Personal production and production imports also require the explicit opt-in below. Source builds never silently fall back to a tenant VM. Images default to 256 MiB, 0.1 vCPU and idle sleep; explicitly supplied resources and sleep settings are preserved. Outbound access is off unless both the token and deployment opt into web egress. Existing managed projects retain their production path.
 
 The shared pool has 64 private ingress slots. Its default remains 2 GiB / 1.5 vCPU. To change it, set the same `sandbox_memory_limit_mib` and `sandbox_cpu_limit` in publisher and executor configurations, and apply matching `MemoryMax`, `MemorySwapMax=0` and `CPUQuota` values to `paas-sandbox.slice`. The executor checks effective cgroup limits and stored reservations before admitting a personal preview. Keep headroom for the controller, existing tenant VMs and the host; do not size this pool from currently free RAM alone. The controller's persistent loopback filter and executor egress policy must allow `23000–23063` and the wake proxy at `23100`.
 
@@ -369,7 +369,7 @@ For operators: deploy the native database modules and `paas-native-databases.ser
 
 ### Keep uploaded files on a personal project
 
-If `poteto doctor` shows `capabilities.persistent_volume.enabled: true`, a personal dynamic application can mount one 1 GiB volume per project and stage, within the existing account volume quota. With a preview-data credential (`poteto login --manage-data`), run:
+On hosted IF.Link, every personal project can attach one 1 GiB volume per stage to a dynamic application, within the account and platform quotas. For other installations, check `capabilities.persistent_volume.enabled` in `poteto doctor`. With a preview-data credential (`poteto login --manage-data`), run:
 
 ```sh
 poteto volume create --stage preview
@@ -382,7 +382,7 @@ Sleep, restart and release deletion preserve files. A release sharing a volume s
 
 Use `export create` with `--quiesce` to include the files in an encrypted project bundle. Visit a sleeping release first: the export briefly pauses an active writer. Restore to a new, empty, volume-enabled project. The volume snapshot is crash-consistent. It captures regular files and directories, not symbolic links, special files or an application-level transaction spanning a database and volume. Disk space for filesystem metadata counts against the 1 GiB allocation.
 
-For self-hosted installations, list the same personal project IDs under `native_volume_projects` in the publisher and executor and enable `infra/execution/paas-native-volumes.service` on the execution host. The service mounts existing filesystems before the Docker daemon starts. The executor reserves the full filesystem image on its disk when provisioning, independently of artifact-storage and CI capacity.
+For self-hosted installations, set `native_volume_projects: true` in both the publisher and executor to enable all personal projects, or use the same list of project IDs on both to restrict access. Enable `infra/execution/paas-native-volumes.service` on the execution host. The service mounts existing filesystems before the Docker daemon starts. The executor reserves the full filesystem image on its disk when provisioning, independently of artifact-storage and CI capacity.
 
 ### Move a preview and its database with an encrypted bundle
 
