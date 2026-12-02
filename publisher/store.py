@@ -436,6 +436,8 @@ class Store:
         from publisher import capacity
         if driver == ARTIFACT_DRIVER:
             return
+        if driver == SANDBOX_DRIVER and capacity.sandbox_slots_used(db, excluding) >= len(capacity.APP_PORTS):
+            raise Problem(429, "Sandbox network slots are reserved; remove an unused release or retry later")
         # A failed release can still own a running container. Its reservation is
         # released only after resource deletion, not when a health check fails.
         totals = capacity.reservations(db, excluding, legacy_vm_accounting=self.settings.legacy_vm_accounting)

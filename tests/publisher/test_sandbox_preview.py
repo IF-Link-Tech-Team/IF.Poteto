@@ -139,6 +139,63 @@ class SandboxPreviewTests(unittest.TestCase):
         with self.assertRaisesRegex(Problem, 'not enabled'):
             disabled.create_deployment(actor, project, spec, None)
 
+    def test_dedicated_subnets_match_all_ingress_ports(self):
+        config = {'sandbox_subnet_pool': '10.254.240.0/22'}
+        subnets = [sandbox.slot_subnet(config, port) for port in sandbox.PORTS]
+        self.assertEqual(64, len(set(subnets)))
+        self.assertEqual(('10.254.240.0/28', '10.254.243.240/28'), (subnets[0], subnets[-1]))
+        expanded = {'sandbox_subnet_pool': '10.254.240.0/20'}
+        self.assertEqual(subnets, [sandbox.slot_subnet(expanded, port) for port in sandbox.PORTS])
+        with self.assertRaisesRegex(ValueError, 'private IPv4 /20 through /22'):
+            sandbox.slot_subnet({'sandbox_subnet_pool': '198.18.0.0/22'}, sandbox.PORTS.start)
+
+    def test_explicit_subnet_is_persisted_and_existing_bridge_is_left_alone(self):
+        config = {'sandbox_subnet_pool': '10.254.240.0/22'}
+        path = self.root/'sandbox.json'
+        receipt = {'host_port': 23000}
+        labels = sandbox.labels(self.release, self.account, self.project)
+        network = {'Labels': labels, 'Options': {'com.docker.network.bridge.name':'psbx23000'},
+                   'IPAM': {'Config':[{'Subnet':'172.29.0.0/16'}]}}
+        with (patch.object(sandbox, 'inspect', return_value=network) as inspect,
+              patch.object(sandbox, 'docker') as docker,
+              patch.object(sandbox.subprocess, 'check_output',
+                           return_value='[{"dst":"default"},{"dst":"10.206.16.0/20"}]') as routes):
+            sandbox.ensure_bridge(config, 'container', receipt, path, labels)
+            docker.assert_not_called()
+            routes.assert_not_called()
+            inspect.return_value = None
+            routes.return_value = '[{"dst":"10.254.240.3"}]'
+            with self.assertRaisesRegex(ValueError, 'overlaps'):
+                sandbox.ensure_bridge(config, 'container', receipt, path, labels)
+            docker.assert_not_called()
+            self.assertFalse(path.exists())
+            routes.return_value = '[{"dst":"default"}]'
+            sandbox.ensure_bridge(config, 'container', receipt, path, labels)
+            args = docker.call_args.args
+            self.assertEqual('10.254.240.0/28', args[args.index('--subnet') + 1])
+            self.assertEqual('10.254.240.0/28', json.loads(path.read_text())['network_subnet'])
+            network['IPAM']['Config'] = [{'Subnet': '10.254.240.16/28'}]
+            inspect.return_value = network
+            with self.assertRaisesRegex(ValueError, 'reserved subnet'):
+                sandbox.ensure_bridge(config, 'container', receipt, path, labels)
+
+    def test_preflight_rejects_a_full_network_lane_but_not_static_uploads(self):
+        store = Store(Settings(self.root, static_artifacts=True))
+        actor = store.authenticate(store.create_account('network-test')['token'])
+        project = store.create_project(actor, 'app')['id']
+        store = Store(replace(store.settings, sandbox_projects=(project,), prebuilt_image_projects=(project,)))
+        spec = DeploymentInput(runtime='image', target='preview', memory_mb=256, cpus=.1).configuration()
+        with store.connection() as db:
+            environment = store.seal({})
+            db.executemany("INSERT INTO deployments(id,project_id,state,config,environment,created,updated,runtime_driver) "
+                           "VALUES(?,?,'failed','{}',?,0,0,?)",
+                           [(f'{slot:024x}', project, environment, SANDBOX_DRIVER) for slot in sandbox.PORTS])
+        with self.assertRaisesRegex(Problem, 'Sandbox network slots') as error:
+            store.preflight(actor, project, spec, 100, 100, 1)
+        self.assertEqual(429, error.exception.status)
+        static = DeploymentInput(runtime='static', target='preview').configuration()
+        self.assertTrue(store.preflight(actor, project, static, 100, 100, 1)['ok'])
+
     def test_sandbox_pool_reservations_match_the_host_slice(self):
         for memory, cpu, count in [(512, .5, 3), (256, .1, 8)]:
             with self.subTest(memory=memory, cpu=cpu), tempfile.TemporaryDirectory() as state:

@@ -1,6 +1,7 @@
 """Opt-in, stateless gVisor previews from native builds or normalized images."""
 import hashlib
 import http.client
+import ipaddress
 import json
 import math
 from pathlib import Path
@@ -14,6 +15,7 @@ RUNTIME = "io.containerd.runsc.v1"
 PORTS = sandbox_wake.APP_PORTS
 ID = re.compile(r"[a-f0-9]{24}")
 ENV = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
+PRIVATE_POOLS = tuple(map(ipaddress.IPv4Network, ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
 
 
 def docker(*args, image=None, timeout=25):
@@ -67,6 +69,49 @@ def save(path, receipt):
     pending.write_text(json.dumps(receipt))
     pending.chmod(0o600)
     pending.replace(path)
+
+
+def slot_subnet(config, host_port):
+    pool = config.get('sandbox_subnet_pool')
+    if pool is None:
+        return None
+    try:
+        if not isinstance(pool, str):
+            raise ValueError
+        network = ipaddress.IPv4Network(pool)
+        if not 20 <= network.prefixlen <= 22 or not any(network.subnet_of(block) for block in PRIVATE_POOLS):
+            raise ValueError
+    except ValueError:
+        raise ValueError('sandbox_subnet_pool must be a private IPv4 /20 through /22 reserved for Poteto') from None
+    # A covering supernet with the same start preserves all existing slot addresses.
+    return str(tuple(network.subnets(new_prefix=28))[PORTS.index(host_port)])
+
+
+def ensure_bridge(config, name, receipt, path, expected):
+    bridge = 'psbx' + str(receipt['host_port'])
+    network = inspect('network', name)
+    subnet = receipt.get('network_subnet')
+    if network is not None:
+        owned(network['Labels'], expected)
+        if network['Options'].get('com.docker.network.bridge.name') != bridge:
+            raise ValueError('Sandbox is attached to an unexpected bridge')
+        if subnet and not any(entry.get('Subnet') == subnet for entry in network['IPAM']['Config']):
+            raise ValueError('Sandbox network does not match its reserved subnet')
+        return
+    subnet = subnet or slot_subnet(config, receipt['host_port'])
+    options = []
+    if subnet:
+        routes = json.loads(subprocess.check_output(['ip', '-j', '-4', 'route', 'show', 'table', 'all'],
+                                                     text=True, timeout=8))
+        if any(ipaddress.IPv4Network(subnet).overlaps(ipaddress.IPv4Network(route['dst'], strict=False))
+               for route in routes if route.get('dst') not in (None, 'default', '0.0.0.0/0')):
+            raise ValueError('Sandbox subnet overlaps an existing host route; contact platform support')
+        receipt['network_subnet'] = subnet
+        save(path, receipt)
+        options = ['--subnet', subnet]
+    flags = [item for key, value in expected.items() for item in ('--label', key + '=' + value)]
+    docker('network', 'create', '--driver', 'bridge', '--opt',
+           'com.docker.network.bridge.name=' + bridge, *options, *flags, name)
 
 
 def image_identities(archive, tag):
@@ -347,16 +392,7 @@ def operation(root, config, release, body, build_status):
         if (receipt.get('personal_preview', False) != personal or receipt.get('memory_mb', memory) != memory
                 or receipt.get('cpus', cpu) != cpu):
             raise ValueError('Sandbox resources do not match the existing receipt')
-        bridge = "psbx" + str(receipt["host_port"])
-        network = inspect("network", name)
-        flags = [item for k, v in expected.items() for item in ("--label", k + "=" + v)]
-        if network is None:
-            docker("network", "create", "--driver", "bridge", "--opt",
-                   "com.docker.network.bridge.name=" + bridge, *flags, name)
-        else:
-            owned(network["Labels"], expected)
-            if network["Options"].get("com.docker.network.bridge.name") != bridge:
-                raise ValueError("Sandbox is attached to an unexpected bridge")
+        ensure_bridge(config, name, receipt, path, expected)
         if config.get('sandbox_web') or outbound == 'web':
             sandbox_network.configure(root, config)
         container = inspect("container", name)

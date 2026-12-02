@@ -1,6 +1,7 @@
 """Admission reservations, shared by quota checks and user-facing usage."""
 import json
 
+from publisher.sandbox_contract import APP_PORTS
 from publisher.store import ARTIFACT_DRIVER, SANDBOX_DRIVER, NATIVE_DATABASE_DRIVER
 
 ACCOUNT = {"memory_mib": 4096, "vcpus": 4}
@@ -72,3 +73,9 @@ def active_count(db, account):
     return db.execute("SELECT count(*) FROM deployments d JOIN projects p ON p.id=d.project_id "
                       "WHERE p.account_id=? AND d.state IN (" + ",".join("?" for _ in ACTIVE) + ")",
                       (account, *ACTIVE)).fetchone()[0]
+
+
+def sandbox_slots_used(db, excluding):
+    # Failed releases can retain their bridge until the owner explicitly removes them.
+    return db.execute("SELECT count(*) FROM deployments WHERE runtime_driver=? AND id!=? AND state!='cancelled'",
+                      (SANDBOX_DRIVER, excluding)).fetchone()[0]

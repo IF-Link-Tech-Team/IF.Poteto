@@ -6,7 +6,8 @@ import re
 import sys
 import time
 
-APP_PORTS = range(23000, 23064)
+from publisher.sandbox_contract import APP_PORTS
+
 PROXY_PORT = 23100
 PROXY = "poteto-sandbox-wake-proxy"
 HEALTHCHECK = Path("/opt/paas-execution/healthcheck")
